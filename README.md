@@ -28,7 +28,7 @@ The only things it can't do for you:
 
 If something fails, run `atrium-setup` again: it skips what is done.
 
-**Rather click?** Download `atrium_0.1.0_amd64.deb`, open it, press Install, then
+**Rather click?** Download `atrium_0.1.1_amd64.deb`, open it, press Install, then
 open **Set up Atrium** from your apps.
 
 | Later | |

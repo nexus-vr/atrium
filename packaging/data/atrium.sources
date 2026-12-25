@@ -1,0 +1,8 @@
+# Atrium's updates, together with Ubuntu's. To stop them, change yes to no.
+Enabled: yes
+Types: deb
+URIs: mirror+https://atrium.institute/apt/mirrors.txt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /usr/share/keyrings/atrium-archive-keyring.gpg

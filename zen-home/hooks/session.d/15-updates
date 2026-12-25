@@ -1,0 +1,30 @@
+#!/bin/sh
+# Says once, after an update, that Atrium is a new version; and when a newer
+# one is waiting. It only reads what Ubuntu's own daily check has found.
+A=${ZEN_HOME_DIR:-/opt/atrium/zen-home}; A=${A%/*}
+SEEN="$HOME/.local/state/zen/version"
+[ -n "$ATRIUM_VERSION" ] || exit 0  # not from the package
+gdbus wait --session --timeout 90 org.freedesktop.Notifications || exit 0
+sleep 3
+
+seen=$(cat "$SEEN" 2>/dev/null)
+if [ -n "$seen" ] && dpkg --compare-versions "$seen" lt "$ATRIUM_VERSION"; then
+  notify-send -a Atrium "Atrium was updated to $ATRIUM_VERSION" \
+    'What is new: <a href="https://atrium.institute/release-notes/">atrium.institute/release-notes</a>'
+fi
+echo "$ATRIUM_VERSION" > "$SEEN"
+
+told=$ATRIUM_VERSION
+while pgrep -x -u "$(id -u)" zen-desktop >/dev/null; do
+  ready=$(LC_ALL=C apt-cache policy atrium 2>/dev/null | sed -n 's/^  Candidate: //p')
+  here=$(cat "$A/VERSION" 2>/dev/null)
+  if [ -n "$ready" ] && [ "$ready" != "(none)" ] && dpkg --compare-versions "$ready" gt "$told"; then
+    if [ "$here" = "$ready" ]; then
+      notify-send -a Atrium "Atrium $ready is installed" "It starts the next time you log in."
+    else
+      notify-send -a Atrium "Atrium $ready is ready" "Install it with Ubuntu's Software Updater."
+    fi
+    told=$ready
+  fi
+  sleep "${ATRIUM_UPDATE_EVERY:-3600}"
+done

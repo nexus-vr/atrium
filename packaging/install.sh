@@ -5,7 +5,7 @@
 # Options: --no-ai (only the desktop), --yes (no questions)
 # All of it runs from main at the end, so a broken download does nothing.
 set -euo pipefail
-VERSION=0.1.0
+VERSION=0.1.1
 URL=${ATRIUM_URL:-https://github.com/nexus-vr/atrium/releases/download/v$VERSION}
 DEB=atrium_${VERSION}_amd64.deb
 

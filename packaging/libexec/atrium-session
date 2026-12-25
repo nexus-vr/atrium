@@ -13,6 +13,8 @@ for hook in "$A"/zen-home/hooks/*; do
   mine="$CONFIG/hooks/${hook##*/}"
   [ -e "$mine" ] || ln -sfn "$hook" "$mine"
 done
+# (0.1.0 left no note of its version; hooks/session.d/15-updates goes by it)
+[ ! -e "$CONFIG/config.toml" ] || [ -e "$STATE/version" ] || echo 0.1.0 > "$STATE/version"
 [ -e "$CONFIG/config.toml" ] || cp "$A/share/atrium/config.toml" "$CONFIG/config.toml"
 # The first time, the look and the room go with your light or dark setting.
 if [ ! -e "$CONFIG/theme" ]; then
@@ -25,6 +27,8 @@ if [ ! -e "$CONFIG/theme" ]; then
 fi
 
 export ZEN_HOME_DIR=$A/zen-home
+# the version that runs, also when a newer one is installed meanwhile
+export ATRIUM_VERSION=$(cat "$A/VERSION")
 export LD_LIBRARY_PATH="$A/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$A/bin:$HOME/.local/bin:$PATH"
 export XDG_DATA_DIRS="$HOME/.local/share/atrium/share:$A/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"

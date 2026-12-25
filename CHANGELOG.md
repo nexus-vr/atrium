@@ -1,3 +1,12 @@
+# 0.1.1 (alpha)
+
+- Updates come with Ubuntu's: new versions of Atrium now show up in Ubuntu's Software Updater, together with everything else.
+- After an update, Atrium puts the matching app on your headset the next time you plug it in.
+- Atrium tells you when a new version is ready, and when it has been updated. It never restarts while you use it: the new version starts at your next login.
+
+**Coming from 0.1.0?** Run the install command one more time, with the headset plugged in:
+`curl -fsSL https://atrium.institute/install.sh | bash`
+
 # 0.1.0 (alpha), first public release
 
 A spatial desktop for Linux in a Meta Quest, over USB.

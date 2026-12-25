@@ -45,7 +45,29 @@ note_batteries() {
   fi
 }
 
-there=no; told=no; turn=0
+# After an update, the headset gets the app that goes with it. Not if the package
+# is newer than the desktop that runs: then the next login does it.
+update_app() {
+  local A=${ZEN_HOME_DIR:-/opt/atrium/zen-home} on said; A=${A%/*}
+  [ -n "$ATRIUM_VERSION" ] && [ "$(cat "$A/VERSION" 2>/dev/null)" = "$ATRIUM_VERSION" ] && [ -f "$A/headset/atrium-headset.apk" ] || return
+  on=$(adb shell dumpsys package "$APP" 2>/dev/null | sed -n 's/.*versionName=//p' | head -n 1 | tr -d '\r')
+  [ -n "$on" ] && [ "$on" != "$ATRIUM_VERSION" ] && [ "$tried" != "$on" ] || return
+  tried=$on
+  if dpkg --compare-versions "$on" gt "$ATRIUM_VERSION"; then
+    notify-send -a Atrium "This headset has a newer Atrium" "It has $on, this PC has $ATRIUM_VERSION. Update Atrium on this PC."
+    log "the headset app is newer: $on"
+    return
+  fi
+  notify-send -a Atrium "Updating Atrium on the headset" "It opens by itself in a moment."
+  if said=$(timeout 180 "$A/bin/atrium-headset" install 2>&1); then
+    log "updated the headset app from $on to $ATRIUM_VERSION"
+  else
+    log "couldn't update the headset app: $said"
+    notify-send -a Atrium "The headset app wasn't updated" "Open a terminal and run: atrium-headset install"
+  fi
+}
+
+there=no; told=no; tried=; turn=0
 while pgrep -x -u "$(id -u)" zen-desktop >/dev/null; do
   if adb get-state >/dev/null 2>&1; then
     adb forward tcp:50051 tcp:50051 >/dev/null 2>&1
@@ -53,6 +75,7 @@ while pgrep -x -u "$(id -u)" zen-desktop >/dev/null; do
       awake
       adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
       if adb shell pm path "$APP" 2>/dev/null | grep -q package:; then
+        update_app
         adb shell am start -n "$APP/android.app.NativeActivity" >/dev/null 2>&1
         log "opened the headset app"
       elif [ "$told" = no ]; then

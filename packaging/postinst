@@ -5,5 +5,12 @@ if [ "$1" = configure ]; then
     udevadm control --reload || true
     udevadm trigger --subsystem-match=usb --attr-match=idVendor=2833 || true
   fi
-  echo "Atrium is installed. Next: run  atrium-setup  (or open Set up Atrium)."
+  # Where updates come from. A file that is there is the user's: it may say "no".
+  S=/etc/apt/sources.list.d/atrium.sources
+  [ -e "$S" ] || [ ! -d "${S%/*}" ] || install -m644 /opt/atrium/share/atrium/atrium.sources "$S"
+  if [ -z "$2" ]; then
+    echo "Atrium is installed. Next: run  atrium-setup  (or open Set up Atrium)."
+  else
+    echo "Atrium is updated. The new version starts the next time you log in."
+  fi
 fi
