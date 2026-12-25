@@ -1,0 +1,20 @@
+Package: atrium
+Version: 0.1.1
+Architecture: amd64
+Maintainer: The Atrium project <noreply@example.org>
+Installed-Size: 103572
+Section: x11
+Priority: optional
+Depends: libc6 (>= 2.43), libcairo2 (>= 1.2.4), libdrm2 (>= 2.4.109), libegl1, libfontconfig1 (>= 2.12.6), libfreetype6 (>= 2.2.1), libgbm1 (>= 21.1.0), libgcc-s1 (>= 3.0), libgl1, libglib2.0-0t64 (>= 2.16.0), libinput10 (>= 1.7.2), libjpeg8 (>= 8c), libpango-1.0-0 (>= 1.22.0), libpangocairo-1.0-0 (>= 1.14.0), libpixman-1-0 (>= 0.27.4), libpng16-16t64 (>= 1.6.46), librsvg2-2 (>= 2.46.0), libseat1 (>= 0.5.0), libstdc++6 (>= 13.1), libsystemd0 (>= 246), libudev1 (>= 183), libvulkan1 (>= 1.2.131.2), libwayland-client0 (>= 1.20.0), libwayland-server0 (>= 1.24.0), libxcb-composite0, libxcb-dri3-0 (>= 1.13), libxcb-icccm4 (>= 0.4.2), libxcb-present0, libxcb-render-util0, libxcb-render0, libxcb-res0 (>= 1.10), libxcb-shm0 (>= 1.10), libxcb-xfixes0, libxcb-xinput0 (>= 1.17.0), libxcb1 (>= 1.6), libxkbcommon0 (>= 1.0.0), adb, bluez, bubblewrap, ca-certificates, curl, dbus-user-session, gir1.2-atspi-2.0, gir1.2-gcr-4, gir1.2-gdesktopenums-3.0, gir1.2-gdkpixbuf-2.0, gir1.2-gdm-1.0, gir1.2-girepository-3.0, gir1.2-gnomebg-4.0, gir1.2-gnomedesktop-4.0, gir1.2-graphene-1.0, gir1.2-gst-plugins-base-1.0, gir1.2-gstreamer-1.0, gir1.2-gtk-4.0, gir1.2-gweather-4.0, gir1.2-ibus-1.0, gir1.2-nm-1.0, gir1.2-polkit-1.0, gir1.2-secret-1, git, gnome-session-canberra, gnome-settings-daemon, gnome-shell, grim, gsettings-desktop-schemas, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, kitty, libatomic1, libcanberra0, libeis1, libglib2.0-bin, libnotify-bin, librsvg2-common, mutter-common, nautilus, network-manager, papirus-icon-theme, pciutils, pipewire-bin, playerctl, pulseaudio-utils, python3, python3-gi, python3-gi-cairo, python3-pil, python3-venv, socat, udisks2, upower, wireplumber, wl-clipboard, xdg-desktop-portal-gtk, xdg-terminal-exec, xdg-user-dirs, xdg-utils, xwayland, xz-utils
+Recommends: gnome-calculator, gnome-control-center, gnome-keyring, gnome-remote-desktop, gnome-text-editor, ibus, localsearch, orca, power-profiles-daemon, xdotool
+Description: Spatial desktop for Linux, in a VR headset
+ Atrium is a spatial desktop for Linux: a full VR desktop environment where
+ apps live as windows around you, built for headsets rather than streamed
+ into one. It adds "Atrium" to the login screen and talks to a Meta Quest over
+ USB. Run atrium-setup afterwards; the AI assistant is optional.
+ .
+ This is an early alpha.
+Filename: v0.1.1/atrium_0.1.1_amd64.deb
+Size: 73857036
+SHA256: 9dff9180798e520e8fe382b8200cc32d23a01f6982362a6f6ddb3fa28167a7e3
+

@@ -1,0 +1,2 @@
+https://atrium.institute/apt/	type:index
+https://github.com/nexus-vr/atrium/releases/download/	type:deb
