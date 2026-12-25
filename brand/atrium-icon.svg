@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+<linearGradient id="linear-pattern-0" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="512">
+<stop offset="0" stop-color="rgb(9%, 9%, 9%)" stop-opacity="1"/>
+<stop offset="1" stop-color="rgb(3.5%, 3.5%, 3.5%)" stop-opacity="1"/>
+</linearGradient>
+<radialGradient id="radial-pattern-0" gradientUnits="userSpaceOnUse" cx="50" cy="16" fx="47.421053" fy="13.052632" r="7" gradientTransform="matrix(3.072, 0, 0, 3.072, 102.4, 102.4)">
+<stop offset="0.05" stop-color="rgb(100%, 100%, 100%)" stop-opacity="1"/>
+<stop offset="0.5725" stop-color="rgb(86%, 86%, 86%)" stop-opacity="1"/>
+<stop offset="1" stop-color="rgb(45%, 45%, 45%)" stop-opacity="1"/>
+</radialGradient>
+</defs>
+<path fill-rule="nonzero" fill="url(#linear-pattern-0)" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter" stroke="rgb(100%, 100%, 100%)" stroke-opacity="0.12" stroke-miterlimit="10" d="M 0 112.640625 C 0 50.429688 50.429688 0 112.640625 0 L 399.359375 0 C 461.570312 0 512 50.429688 512 112.640625 L 512 399.359375 C 512 461.570312 461.570312 512 399.359375 512 L 112.640625 512 C 50.429688 512 0 461.570312 0 399.359375 Z M 0 112.640625 "/>
+<path fill="none" stroke-width="9" stroke-linecap="round" stroke-linejoin="miter" stroke="rgb(98%, 98%, 98%)" stroke-opacity="1" stroke-miterlimit="10" d="M 65.659332 21.58432 C 80.775706 28.885651 88.837433 45.667775 85.092672 62.031555 C 81.346639 78.396606 66.787211 89.999644 50 89.999644 C 33.212789 89.999644 18.653361 78.396606 14.907328 62.031555 C 11.162567 45.667775 19.224294 28.885651 34.340668 21.58432 " transform="matrix(3.072, 0, 0, 3.072, 102.4, 102.4)"/>
+<path fill-rule="nonzero" fill="url(#radial-pattern-0)" d="M 277.503906 151.550781 C 277.503906 163.429688 267.875 173.054688 256 173.054688 C 244.125 173.054688 234.496094 163.429688 234.496094 151.550781 C 234.496094 139.675781 244.125 130.046875 256 130.046875 C 267.875 130.046875 277.503906 139.675781 277.503906 151.550781 "/>
+</svg>

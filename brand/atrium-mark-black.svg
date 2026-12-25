@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+<defs>
+<radialGradient id="radial-pattern-0" gradientUnits="userSpaceOnUse" cx="50" cy="16" fx="47.421053" fy="13.052632" r="7" gradientTransform="matrix(5.12, 0, 0, 5.12, 0, 0)">
+<stop offset="0.05" stop-color="rgb(42%, 42%, 42%)" stop-opacity="1"/>
+<stop offset="1" stop-color="rgb(4%, 4%, 4%)" stop-opacity="1"/>
+</radialGradient>
+</defs>
+<path fill="none" stroke-width="9" stroke-linecap="round" stroke-linejoin="miter" stroke="rgb(3.9%, 3.9%, 3.9%)" stroke-opacity="1" stroke-miterlimit="10" d="M 65.658569 21.583557 C 80.775452 28.886414 88.838196 45.667267 85.092926 62.031555 C 81.346893 78.396606 66.78772 90.000153 50 90.000153 C 33.21228 90.000153 18.653107 78.396606 14.907074 62.031555 C 11.161804 45.667267 19.224548 28.886414 34.341431 21.583557 " transform="matrix(5.12, 0, 0, 5.12, 0, 0)"/>
+<path fill-rule="nonzero" fill="url(#radial-pattern-0)" d="M 291.839844 81.921875 C 291.839844 101.714844 275.792969 117.761719 256 117.761719 C 236.207031 117.761719 220.160156 101.714844 220.160156 81.921875 C 220.160156 62.125 236.207031 46.078125 256 46.078125 C 275.792969 46.078125 291.839844 62.125 291.839844 81.921875 "/>
+</svg>
