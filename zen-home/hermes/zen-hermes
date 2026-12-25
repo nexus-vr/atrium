@@ -1,0 +1,2565 @@
+#!/usr/bin/python3
+"""The Hermes panel: talk to the Hermes agent in VR.
+
+The top bar's Ask button opens the panel and listens. An orb moves with your
+voice and your words appear as you speak. Press B (or Send) to send them to
+Hermes; its answer (and the steps it takes) appear in the panel, and Talk
+continues the conversation.
+
+The panel is the screen; the voice service (voice/zen-voice) owns the
+microphone and speaker: it hears you (ask mode), says replies, and runs live
+calls, sending events to this panel over $XDG_RUNTIME_DIR/zen-hermes.sock. Zen's hooks drive it through D-Bus actions:
+listen, listen-stop, submit, hide, stop.
+
+    zen-hermes            start and show
+    zen-hermes --hidden   start in the background
+    zen-hermes --orb      start as the orb (Zen docks it on the top bar)
+    zen-hermes --listen   start, show and listen
+    zen-hermes --about ID show, listen, and ask about that window
+"""
+
+import json
+import signal
+import re
+import math
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import warnings
+
+# Gdk.Texture.new_for_pixbuf still works; GTK only wants new code to avoid it
+warnings.filterwarnings("ignore", message=".*new_for_pixbuf", category=DeprecationWarning)
+
+# GTK asks the desktop "portal" for settings at startup; outside GNOME that
+# can hang for 25 s.
+os.environ["GDK_DEBUG"] = ",".join(
+    filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
+
+HOME_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(HOME_DIR, "agents"))
+import agents  # noqa: E402
+
+# which agent this panel is: Atrium, or --agent NAME (another Hermes profile,
+# docked beside Atrium with its own chats, history and colour)
+AGENT = agents.info(sys.argv[sys.argv.index("--agent") + 1]
+                    if "--agent" in sys.argv[:-1] else agents.MAIN)
+SLUG, NAME, MAIN = AGENT["slug"], AGENT["name"], AGENT["main"]
+APP_ID = AGENT["app_id"]
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+SOCKET_PATH = AGENT["socket"]
+HERMES_SESSION = "Zen VR panel"  # conversations are "Zen VR panel <start time>"
+SESSION_FILE = AGENT["session_file"]
+NEW_CHAT_AFTER = 20 * 60  # seconds of quiet before a fresh conversation
+ATRIUM_DB = AGENT["db"]  # Hermes keeps them all (this agent's profile)
+OLD_DB = None
+# the record of what's said (typed, spoken, calls), shared with zen-voice
+sys.path.insert(0, os.path.join(HOME_DIR, "voice"))
+import atrium_record as record  # noqa: E402
+VOICE_SOCKET = os.path.join(RUNTIME_DIR, "zen-voice.sock")  # the voice service
+
+
+def read_view_setting():
+    try:
+        with open(VIEW_SETTING) as file:
+            return file.read().strip()
+    except OSError:
+        return "full"
+
+
+def current_session():
+    """This conversation's name: kept while you keep talking, fresh after 20
+    quiet minutes (a long-stale history makes every request bigger and the
+    model less sure what "it" means). Returns (name, is_new)."""
+    now = time.time()
+    try:
+        with open(SESSION_FILE) as file:
+            state = json.load(file)
+    except (OSError, ValueError):
+        state = {}
+    fresh = now - state.get("last", 0) > NEW_CHAT_AFTER or not state.get("name")
+    if fresh:
+        state["name"] = f"{HERMES_SESSION} {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}"
+    state["last"] = now
+    try:
+        os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
+        with open(SESSION_FILE, "w") as file:
+            json.dump(state, file)
+    except OSError:
+        pass
+    return state["name"], fresh
+
+
+def use_session(name):
+    """Make `name` the conversation the next request continues ("" or None:
+    a fresh one)."""
+    state = {"name": name, "last": time.time()} if name else {}
+    try:
+        os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
+        with open(SESSION_FILE, "w") as file:
+            json.dump(state, file)
+    except OSError:
+        pass
+
+
+def spoken_text(content):
+    """What the user actually said, without the notes the panel adds in front
+    ("[Said by voice...]", "[Desktop now: ...]", "[Done just now...]")."""
+    text = content or ""
+    while text.startswith("["):
+        depth, end = 0, -1
+        for i, ch in enumerate(text):
+            depth += ch == "["
+            depth -= ch == "]"
+            if depth == 0:
+                end = i
+                break
+        if end < 0:  # a note cut short (its brackets don't close): what follows the last one
+            cut = text.rfind("]\n")
+            text = text[cut + 2:] if cut >= 0 else text
+            break
+        text = text[end + 1:].lstrip()
+    return text.strip()
+
+
+def past_conversations(limit=40):
+    """The panel's conversations, newest first: [(name, last activity, first
+    thing said, number asked, database)]; Atrium's own, then older ones."""
+    found = [c + (ATRIUM_DB,) for c in _conversations_in(ATRIUM_DB, limit)]
+    names = {c[0] for c in found}
+    if OLD_DB:
+        found += [c + (OLD_DB,) for c in _conversations_in(OLD_DB, limit) if c[0] not in names]
+    names = {c[0] for c in found}
+    only_recorded = {}
+    for entry in record.entries(agent=SLUG):
+        name = entry.get("session")
+        if not name or name in names or not name.startswith(HERMES_SESSION):
+            continue
+        c = only_recorded.setdefault(name, [name, 0, "", 0, ATRIUM_DB])
+        c[1] = max(c[1], entry.get("ts", 0))
+        if entry.get("role") == "user":
+            c[3] += 1
+            c[2] = c[2] or entry["text"]
+    found += [tuple(c) for c in only_recorded.values()]
+    found.sort(key=lambda c: c[1], reverse=True)
+    return found[:limit]
+
+
+# The panel's own names for past conversations, and the ones hidden from its
+# list (Hermes's store is never changed: hiding is not deleting).
+LABELS_FILE = os.path.expanduser(f"~/.config/zen-desktop/conversations-{SLUG}.json")
+
+
+RUN_FILE = os.path.expanduser(f"~/.config/zen-desktop/agent-run-{SLUG}.json")
+REASONING_LEVELS = ["", "none", "low", "medium", "high"]  # "" = the profile's own
+
+
+def run_settings():
+    """This agent's model and reasoning level for the panel ("" = the
+    Hermes profile's own)."""
+    try:
+        with open(RUN_FILE) as file:
+            data = json.load(file)
+        return {"model": str(data.get("model", "")).strip(),
+                "reasoning": str(data.get("reasoning", "")).strip()}
+    except (OSError, ValueError, AttributeError):
+        return {"model": "", "reasoning": ""}
+
+
+def save_run_settings(settings):
+    os.makedirs(os.path.dirname(RUN_FILE), exist_ok=True)
+    tmp = RUN_FILE + ".tmp"
+    with open(tmp, "w") as file:
+        json.dump(settings, file)
+    os.replace(tmp, RUN_FILE)
+
+
+def profile_model():
+    try:
+        with open(AGENT["config"]) as file:
+            text = file.read()
+    except OSError:
+        return ""
+    match = re.search(r"^model:\s*\n(?:[ \t]+.*\n)*?[ \t]+default:\s*['\"]?([^'\"\n]+)", text, re.M)
+    return match.group(1).strip() if match else ""
+
+
+def conversation_labels():
+    try:
+        with open(LABELS_FILE) as file:
+            data = json.load(file)
+        return {"names": dict(data.get("names", {})), "hidden": list(data.get("hidden", []))}
+    except (OSError, ValueError, AttributeError):
+        return {"names": {}, "hidden": []}
+
+
+def save_conversation_labels(labels):
+    os.makedirs(os.path.dirname(LABELS_FILE), exist_ok=True)
+    tmp = LABELS_FILE + ".tmp"
+    with open(tmp, "w") as file:
+        json.dump(labels, file, indent=1)
+    os.replace(tmp, LABELS_FILE)
+
+
+def _conversations_in(path, limit):
+    import sqlite3
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        rows = db.execute(
+            "SELECT s.id, s.title, MAX(m.timestamp), COUNT(CASE WHEN m.role='user' THEN 1 END) "
+            "FROM sessions s JOIN messages m ON m.session_id = s.id "
+            "WHERE s.title LIKE ? GROUP BY s.id ORDER BY MAX(m.timestamp) DESC LIMIT ?",
+            (HERMES_SESSION + "%", limit)).fetchall()
+        out = []
+        for sid, title, last, asked in rows:
+            first = db.execute("SELECT content FROM messages WHERE session_id=? AND role='user' "
+                               "ORDER BY timestamp LIMIT 1", (sid,)).fetchone()
+            out.append((title, last or 0, spoken_text(first[0] if first else ""), asked))
+        db.close()
+        return out
+    except Exception:  # noqa: BLE001 - no database yet, locked...
+        return []
+
+
+def conversation_messages(name, limit=80, path=ATRIUM_DB, timed=False):
+    """[(role, text)] of a past conversation: what was said and answered,
+    typed or in live calls, in order ((time, role, text) with timed)."""
+    import sqlite3
+    rows = []
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        rows = db.execute(
+            "SELECT m.timestamp, m.role, m.content FROM messages m JOIN sessions s "
+            "ON m.session_id = s.id WHERE s.title = ? AND m.role IN ('user', 'assistant') "
+            "AND COALESCE(m.content,'') != '' ORDER BY m.timestamp", (name,)).fetchall()
+        db.close()
+    except Exception:  # noqa: BLE001
+        pass
+    # The record has everything said since it began (typed, spoken, calls);
+    # Hermes's store fills in what came before it.
+    recorded = record.entries(name, agent=SLUG)
+    began = recorded[0]["ts"] if recorded else float("inf")
+    out = []
+    for when, role, content in rows:
+        if (when or 0) >= began - 1:
+            continue
+        text = spoken_text(content) if role == "user" else (content or "").strip()
+        if role == "user" and text.startswith("You've reached the maximum"):
+            continue  # Hermes's own nudge, not the user
+        if text:
+            out.append((when or 0, role, text))
+    out += [(e["ts"], e.get("role", "user"), e["text"]) for e in recorded]
+    out.sort(key=lambda m: m[0])
+    out = out[-limit:]
+    return out if timed else [(role, text) for _when, role, text in out]
+
+
+def conversation_context(name, limit=24, budget=5000):
+    """The end of a conversation as plain lines, for the live voice."""
+    lines = [f"{'User' if role == 'user' else NAME}: {' '.join(text.split())[:400]}"
+             for role, text in conversation_messages(name, limit=limit)]
+    while lines and sum(len(line) + 1 for line in lines) > budget:
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+WIDTH, HEIGHT = 760, 520
+
+GOLD = (0.98, 0.98, 0.98)  # the orb: shadcn is monochrome, so white (Atrium)
+# another agent's orb: its Hermes colour
+TINT = None if MAIN else tuple(int(AGENT["color"][i:i + 2], 16) / 255 for i in (1, 3, 5))
+if TINT:
+    GOLD = TINT
+STATE_FILE = AGENT["state_file"]
+OPENAI_KEY_FILE = os.path.expanduser("~/.config/zen-desktop/openai-key")  # set: calls are live
+COMPACT_REPLY_SECONDS = 60  # the orb view shows an answer this long
+COMPACT_REPLY_CHARS = 320  # ... this much of it (the chat has all of it)
+CALL_SEND_AFTER_MS = 700  # on a call: quiet this long after a phrase sends it
+VIEW_SETTING = AGENT["view_setting"]  # "mini" or "full"
+BUSY_FILE = AGENT["busy_file"]  # Hermes is working
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "look"))
+import atrium_theme  # noqa: E402
+
+CSS = b"""
+* { font-family: "Geist", sans-serif; }
+window.hermes { background: transparent; }
+.hermes-panel {
+  background-color: #0a0a0a;
+  background-image: radial-gradient(circle, #1c1c1c 1px, transparent 1.5px);
+  background-size: 16px 16px;
+  border-radius: 24px;
+  border: 1.5px solid #525252;
+  padding: 18px 20px 16px 20px;
+}
+.hermes-panel.mini { padding: 6px; border-radius: 20px; }
+/* the smallest view: the orb, three icons, and bubbles beside it */
+.hermes-compact {
+  background-color: #0a0a0a;
+  border: 1.5px solid #525252;
+  border-radius: 24px;
+  padding: 10px 12px;
+}
+.compact-name { color: #a1a1aa; font-size: 13px; font-weight: 500; margin-top: -2px; }
+.compact-icon {
+  background: transparent; color: #a3a3a3; border: none; box-shadow: none;
+  border-radius: 9999px; min-height: 30px; min-width: 30px; padding: 0;
+}
+.compact-icon:hover { background-color: var(--fill-hover); color: #fafafa; }
+.compact-icon.live { background-color: var(--rose); color: var(--on-pastel); }
+.compact-icon.live:hover { background-color: color-mix(in srgb, var(--rose) 85%, white); }
+.compact-you {
+  color: var(--on-pastel); background-color: var(--sky); font-size: 15px;
+  border-radius: 16px 16px 6px 16px; padding: 8px 12px;
+}
+.compact-you.empty { color: #a3a3a3; background-color: transparent; border: 1px solid #262626; }
+.compact-reply {
+  color: #fafafa; background-color: var(--fill); font-size: 15px;
+  border: 1px solid transparent; border-radius: 16px 16px 16px 6px; padding: 8px 12px;
+}
+.compact-reply.error { color: #f87171; }
+.compact-step {
+  color: #a3a3a3; font-family: "Geist Mono", monospace; font-size: 13px;
+  border: 1px dotted #737373; border-radius: 9999px; padding: 3px 10px;
+}
+.hermes-panel.mini .hermes-transcript { border: none; padding: 10px 12px; }
+.hermes-panel.mini .hermes-transcript.reply { color: #d4d4d4; }
+.hermes-ghost {
+  background: transparent; color: #a3a3a3; border: none; box-shadow: none;
+  border-radius: 9999px; min-height: 34px; min-width: 34px; padding: 0;
+}
+.hermes-ghost:hover { background-color: var(--fill-hover); color: #fafafa; }
+popover.hermes-history > contents { padding: 0; }
+.history-title { color: #a3a3a3; font-size: 13px; font-weight: 600; margin: 4px 8px 6px; }
+.history-row { background: transparent; border: none; border-radius: 12px; padding: 8px 10px;
+  box-shadow: none; }
+.history-row:hover { background-color: var(--fill-hover); }
+.history-row label { color: #fafafa; font-size: 14px; }
+.history-row .history-when { color: #a3a3a3; font-size: 13px; }
+.history-action { background: transparent; border: none; box-shadow: none; color: #a3a3a3;
+  border-radius: 9999px; min-height: 30px; min-width: 30px; padding: 0; }
+.history-action:hover { background-color: var(--fill-press); color: #fafafa; }
+.history-rename { color: #fafafa; min-height: 34px; margin: 2px 4px; }
+.history-toggle { background: transparent; border: none; box-shadow: none; color: #a3a3a3;
+  font-size: 13px; margin: 4px 4px 0; }
+.history-toggle:hover { color: #fafafa; }
+.hermes-title { color: #fafafa; font-size: 20px; font-weight: 600; }
+.hermes-status { color: #a3a3a3; font-size: 14px; }
+.hermes-thumb {
+  background-color: var(--fill);
+  border: none;
+  border-radius: 14px;
+  padding: 6px;
+}
+.hermes-thumb-label { color: #a3a3a3; font-size: 13px; }
+.step-thumb {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 0 0 4px 14px;
+}
+.step-thumb:hover { border-color: var(--line-strong); }
+.hermes-status.listening { color: #fafafa; }
+.hermes-transcript {
+  color: #fafafa;
+  font-size: 19px;
+  background-color: #0a0a0a;
+  border: 1px solid #262626;
+  border-radius: 16px;
+  padding: 12px 16px;
+}
+.hermes-transcript.empty { color: #737373; }
+.bubble-user {
+  color: var(--on-pastel);
+  font-size: 15px;
+  background-color: var(--sky);
+  border-radius: 16px 16px 6px 16px;
+  padding: 9px 14px;
+}
+.bubble-user selection { background-color: var(--on-pastel); color: var(--sky); }
+.bubble-hermes {
+  color: #fafafa;
+  font-size: 15px;
+  background-color: #171717;
+  border: 1px solid transparent;
+  border-radius: 16px 16px 16px 6px;
+  padding: 9px 14px;
+}
+.bubble-step { color: #a3a3a3; font-size: 13px; font-family: "Geist Mono", monospace; }
+/* empty state: what to ask */
+.suggest-title { color: #a3a3a3; font-size: 13px; margin-bottom: 2px; }
+.about-chip {
+  background-color: #171717;
+  color: #d4d4d4;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  padding: 3px 12px;
+  font-size: 13px;
+  margin: 6px 0 0 0;
+  min-height: 0;
+  box-shadow: none;
+}
+.about-chip:hover { background-color: #262626; color: #fafafa; }
+.suggestion {
+  background: #0a0a0a;
+  color: #fafafa;
+  border: 1px dotted #737373;
+  border-radius: 14px;
+  padding: 9px 14px;
+  font-size: 14px;
+  font-weight: 400;
+}
+.suggestion:hover { background: #171717; border-style: solid; }
+.bubble-error { color: #f87171; font-size: 14px; }
+/* under a reply: small quiet buttons */
+.reply-action {
+  background: transparent; color: #737373; border: none; box-shadow: none;
+  border-radius: 9999px; padding: 3px 10px; font-size: 13px; min-height: 0;
+  margin: -2px 0 0 0;
+}
+.reply-action:hover { background: #171717; color: #fafafa; }
+.reply-time { color: #a3a3a3; font-size: 13px; }
+.suggest-hint { color: #a3a3a3; font-size: 13px; margin-top: 6px; }
+label.bubble-hermes link { color: #fafafa; text-decoration-line: underline; }
+label.bubble-hermes link:hover { color: #d4d4d4; }
+.reply-action:disabled { color: #525252; background: transparent; }
+.hermes-hint { color: #a3a3a3; font-size: 13px; }
+.hermes-button {
+  min-height: 38px; padding: 0 18px; border-radius: 9999px; font-weight: 500;
+  font-size: 14px; box-shadow: none;
+}
+.hermes-button.primary { background-color: #fafafa; color: #0a0a0a; border: none; }
+.hermes-button.primary:hover { background-color: #e5e5e5; }
+.hermes-button.outline { background-color: transparent; color: #fafafa; border: 1px solid var(--line-round); }
+.hermes-button.outline:hover { background-color: var(--fill-hover); }
+.hermes-button.call-live { background-color: var(--rose); color: var(--on-pastel); border: none; }
+.hermes-button.call-live:hover { background-color: color-mix(in srgb, var(--rose) 85%, white); }
+"""
+
+
+def _rgba(r, g, b, a=1.0):
+    color = Gdk.RGBA()
+    color.red, color.green, color.blue, color.alpha = r, g, b, a
+    return color
+
+
+def _stops(*stops):
+    result = []
+    for offset, color in stops:
+        stop = Gsk.ColorStop()
+        stop.offset = offset
+        stop.color = color
+        result.append(stop)
+    return result
+
+
+class Orb(Gtk.Widget):
+    """A glowing gold orb that swells and wobbles with the voice level.
+
+    Drawn with GTK's GPU drawing (snapshots), no Cairo needed.
+    """
+
+    def __init__(self, size=72):
+        super().__init__()
+        self.size = size
+        self.set_size_request(size, size)
+        self.state = "idle"  # idle | listening | thinking
+        self.target_level = 0.0
+        self.level = 0.0
+        self.phase = 0.0
+        self.last_time = None
+        self.add_tick_callback(self._tick)
+
+    def set_level(self, level):
+        self.target_level = max(0.0, min(1.0, level))
+
+    def _tick(self, _widget, clock):
+        now = clock.get_frame_time() / 1e6
+        dt = 0.016 if self.last_time is None else min(0.1, now - self.last_time)
+        self.last_time = now
+        # rise fast, fall slowly, like a VU meter
+        rate = 18.0 if self.target_level > self.level else 4.0
+        self.level += (self.target_level - self.level) * min(1.0, rate * dt)
+        if self.state != "listening":
+            self.target_level = 0.0
+        self.phase += dt * (2.0 + 8.0 * self.level)
+        self.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def _circle(self, snapshot, cx, cy, rx, ry, stops):
+        bounds = Graphene.Rect().init(cx - rx, cy - ry, 2 * rx, 2 * ry)
+        rounded = Gsk.RoundedRect()
+        rounded.init_from_rect(bounds, max(rx, ry))
+        snapshot.push_rounded_clip(rounded)
+        snapshot.append_radial_gradient(
+            bounds, Graphene.Point().init(cx - rx * 0.3, cy - ry * 0.35),
+            rx * 1.3, ry * 1.3, 0.0, 1.0, stops)
+        snapshot.pop()
+
+    def do_snapshot(self, snapshot):
+        width, height = self.get_width(), self.get_height()
+        cx, cy = width / 2, height / 2
+        base = min(width, height) * 0.30
+        level = self.level if self.state == "listening" else 0.0
+        radius = base * (1.0 + 0.03 * math.sin(self.phase * 0.8) + 0.32 * level)
+
+        # glow
+        glow = radius * 1.7
+        bounds = Graphene.Rect().init(cx - glow, cy - glow, 2 * glow, 2 * glow)
+        snapshot.append_radial_gradient(
+            bounds, Graphene.Point().init(cx, cy), glow, glow, 0.0, 1.0,
+            _stops((0.35, _rgba(*GOLD, 0.25 + 0.45 * level)),
+                   (1.0, _rgba(*GOLD, 0.0))))
+
+        # body: squashes and stretches with the voice
+        wobble = 0.12 * level
+        rx = radius * (1 + wobble * math.sin(self.phase * 2.1))
+        ry = radius * (1 + wobble * math.cos(self.phase * 2.7))
+        if TINT:  # another agent: its colour, lit from the top left
+            r, g, b = TINT
+            body = _stops((0.0, _rgba(0.6 + 0.4 * r, 0.6 + 0.4 * g, 0.6 + 0.4 * b)),
+                          (0.55, _rgba(r, g, b)),
+                          (1.0, _rgba(0.45 * r, 0.45 * g, 0.45 * b)))
+        else:
+            body = _stops((0.0, _rgba(1.0, 1.0, 1.0)),
+                          (0.55, _rgba(0.83, 0.83, 0.83)),
+                          (1.0, _rgba(0.45, 0.45, 0.45)))
+        self._circle(snapshot, cx, cy, rx, ry, body)
+
+        # thinking: a small light circling the orb
+        if self.state == "thinking":
+            angle = self.phase * 1.5
+            orbit = radius * 1.4
+            dot = max(3.0, radius * 0.16)
+            self._circle(snapshot, cx + orbit * math.cos(angle),
+                         cy + orbit * math.sin(angle), dot, dot,
+                         _stops((0.0, _rgba(1, 1, 1)), (1.0, _rgba(*GOLD))))
+
+
+class Orbs:
+    """The orb drawn in both views: one state and voice level for both."""
+
+    def __init__(self, *orbs):
+        self._orbs = orbs
+
+    @property
+    def state(self):
+        return self._orbs[0].state
+
+    @state.setter
+    def state(self, value):
+        for orb in self._orbs:
+            orb.state = value
+
+    def set_level(self, level):
+        for orb in self._orbs:
+            orb.set_level(level)
+
+
+class HermesWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title=NAME)
+        self.set_default_size(WIDTH, HEIGHT)
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.add_css_class("hermes")
+        self.connect("close-request", lambda _w: (self.dismiss(), True)[1])
+
+        self.listening = False
+        self.pending_phrases = 0   # phrases still being transcribed
+        self.submit_requested = False
+        self.busy = False          # Hermes is answering
+        self.queued = []           # questions asked while it was busy
+        self.process = None        # the running `hermes chat`
+        self.stopping = False      # Stop was pressed for it
+        self.transcript = ""
+        self.reply_label = None
+        self.in_call = False       # a voice call: listen, answer aloud, listen again
+        self.live = None           # set during a live call (zen-voice runs it)
+        self.speaking_reply = False  # zen-voice is saying a reply
+        self.live_calls = []       # its requests Atrium is answering, oldest first
+        self.skip_user_bubble = False
+        self._call_send_timer = 0
+        self._call_resume_timer = 0
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        panel.add_css_class("hermes-panel")
+
+        header = Gtk.Box(spacing=12)
+        header_orb = Orb()
+        header.append(header_orb)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        title = Gtk.Label(label=NAME, xalign=0)
+        title.add_css_class("hermes-title")
+        self.status = Gtk.Label(label="Click the field to speak", xalign=0)
+        self.status.add_css_class("hermes-status")
+        titles.append(title)
+        titles.append(self.status)
+        titles.set_hexpand(True)
+        header.append(titles)
+        # what Hermes is working on: a live picture of that window
+        self.thumb = Gtk.Picture()
+        self.thumb.set_can_shrink(True)
+        self.thumb.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.thumb.set_size_request(-1, THUMB_HEIGHT)
+        self.thumb_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.thumb_frame.add_css_class("hermes-thumb")
+        self.thumb_frame.append(self.thumb)
+        self.thumb_label = Gtk.Label(xalign=0.5)
+        self.thumb_label.add_css_class("hermes-thumb-label")
+        self.thumb_label.set_ellipsize(3)
+        self.thumb_label.set_max_width_chars(22)
+        self.thumb_frame.append(self.thumb_label)
+        self.thumb_frame.set_visible(False)
+        header.append(self.thumb_frame)
+        new_chat = Gtk.Button(icon_name="list-add-symbolic", valign=Gtk.Align.START,
+                              tooltip_text="New conversation")
+        new_chat.add_css_class("hermes-ghost")
+        new_chat.connect("clicked", lambda _b: self.new_conversation())
+        header.append(new_chat)
+        self.history_button = Gtk.Button(icon_name="document-open-recent-symbolic",
+                                         valign=Gtk.Align.START,
+                                         tooltip_text="Past conversations")
+        self.history_button.add_css_class("hermes-ghost")
+        self.history_button.connect("clicked", lambda _b: self.show_past())
+        header.append(self.history_button)
+        header.append(self._build_options())
+        minimize = Gtk.Button(icon_name="go-up-symbolic", valign=Gtk.Align.START,
+                              tooltip_text="Just the orb")
+        minimize.add_css_class("hermes-ghost")
+        minimize.connect("clicked", lambda _b: self.set_mini(True))
+        header.append(minimize)
+        self.header = header
+        self.panel = panel
+        panel.append(header)
+
+        self.history = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._show_suggestions()
+        GLib.idle_add(self._restore_conversation)
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_vexpand(True)
+        self.scroller.set_child(self.history)
+        # stay on the newest line as the history grows (pictures arrive late)
+        self.scroller.get_vadjustment().connect(
+            "notify::upper", lambda adjustment, _: adjustment.set_value(adjustment.get_upper()))
+        panel.append(self.scroller)
+
+        # "About: <window>": set by a window's ✦ button, sent with the next question
+        self.about = None
+        self.about_chip = Gtk.Button()
+        self.about_chip.add_css_class("about-chip")
+        self.about_chip.set_halign(Gtk.Align.START)
+        self.about_chip.set_tooltip_text("Click to ask about the whole desktop instead")
+        self.about_chip.connect("clicked", lambda _b: self.set_about(None))
+        self.about_chip.set_visible(False)
+        panel.append(self.about_chip)
+
+        self.transcript_label = Gtk.Label(xalign=0, wrap=True)
+        self.transcript_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.transcript_label.add_css_class("hermes-transcript")
+        panel.append(self.transcript_label)
+
+        # clicking the input field starts listening (again: stops)
+        field_click = Gtk.GestureClick()
+        field_click.connect("released", lambda *_: None if self.live is not None
+                            else self.listen_stop() if self.listening else self.listen())
+        self.transcript_label.add_controller(field_click)
+        self.mini_reply = ""  # an instant reply shown in the small view's field
+
+        footer = Gtk.Box(spacing=8)
+        self.footer = footer
+        hint = Gtk.Label(label="B to send  ·  Esc to close", xalign=0, hexpand=True)
+        hint.add_css_class("hermes-hint")
+        footer.append(hint)
+        self.talk_button = Gtk.Button(label="Start listening")
+        for css in ("hermes-button", "outline"):
+            self.talk_button.add_css_class(css)
+        self.talk_button.connect("clicked", lambda _b: self.listen_stop() if self.listening else self.listen())
+        footer.append(self.talk_button)
+        self.call_button = Gtk.Button(label="Call")
+        self.call_button.set_tooltip_text(f"Talk with {NAME} hands-free (one call at a time)")
+        for css in ("hermes-button", "outline"):
+            self.call_button.add_css_class(css)
+        self.call_button.connect("clicked", lambda _b: self.end_call() if self.in_call else self.start_call())
+        footer.append(self.call_button)
+        send_button = Gtk.Button(label="Send")
+        self.send_button = send_button
+        for css in ("hermes-button", "primary"):
+            send_button.add_css_class(css)
+        send_button.connect("clicked", lambda _b: self.stop_task() if self.busy else self.submit())
+        footer.append(send_button)
+        panel.append(footer)
+        self.compact = self._build_compact()
+        self.orb = Orbs(header_orb, self.compact_orb)
+        self.set_child(panel)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+
+        self.mini = False
+        self.set_mini(read_view_setting() == "mini", save=False)
+        self._show_transcript()
+
+    # --- display ------------------------------------------------------------
+
+    def set_mini(self, mini, save=True):
+        """The small view is the orb with three icons (call, chat, history)
+        and bubbles beside it: what you say, the steps Atrium takes, its
+        answer. The full one has the conversation, the buttons and what
+        Atrium is looking at. Zen keeps the top-left corner where it is as
+        the size changes."""
+        self.mini = mini
+        if mini:
+            self.set_child(self.compact)
+            self._compact_refresh()
+        else:
+            self.about_chip.set_visible(self.about is not None)
+            self.set_child(self.panel)
+            self.set_default_size(WIDTH, HEIGHT)
+            self.mini_reply = ""
+            GLib.idle_add(self._scroll_to_end)  # the newest, as in the orb view
+        self._show_transcript()
+        if save:
+            try:
+                os.makedirs(os.path.dirname(VIEW_SETTING), exist_ok=True)
+                with open(VIEW_SETTING, "w") as file:
+                    file.write("mini\n" if mini else "full\n")
+            except OSError:
+                pass
+
+    # --- the orb view -------------------------------------------------------
+
+    def _build_compact(self):
+        box = Gtk.Box(spacing=12)
+        box.add_css_class("hermes-compact")
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                       valign=Gtk.Align.START)
+        self.compact_orb = Orb(size=84)
+        self.compact_orb.set_tooltip_text("Click to talk, click again to send")
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_: self._compact_orb_clicked())
+        self.compact_orb.add_controller(click)
+        left.append(self.compact_orb)
+        # the name, so a row of docked agents can be told apart
+        name = Gtk.Label(label=NAME, halign=Gtk.Align.CENTER)
+        name.add_css_class("compact-name")
+        left.append(name)
+        icons = Gtk.Box(spacing=2, halign=Gtk.Align.CENTER)
+
+        def icon(name, tip, action):
+            button = Gtk.Button(icon_name=name, tooltip_text=tip)
+            button.add_css_class("compact-icon")
+            button.connect("clicked", lambda _b: action())
+            icons.append(button)
+            return button
+
+        self.compact_call = icon("call-start-symbolic", "Live call",
+                                 lambda: self.end_call() if self.in_call else self.start_call())
+        icon("chat-message-new-symbolic", "Chat: the full panel, to type",
+             lambda: self.set_mini(False))
+        icon("document-open-recent-symbolic", "Past conversations", self._compact_history)
+        left.append(icons)
+        box.append(left)
+
+        self.compact_bubbles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                                       valign=Gtk.Align.CENTER)
+        self.compact_bubbles.set_visible(False)
+        box.append(self.compact_bubbles)
+        self.compact_steps = []     # this answer's step labels (in the chat)
+        self.compact_reply = None   # (label in the chat, kind) of the answer
+        self.compact_reply_timer = 0
+        self.loading = False        # filling the chat from a record: no bubbles
+        return box
+
+    def _compact_orb_clicked(self):
+        if self.live is not None:  # a live call listens all the time
+            return
+        if self.listening:
+            self.submit()  # stop, and send what was said
+        elif not self.busy:
+            self.listen()
+
+    def _compact_history(self):
+        self.set_mini(False)
+        if not getattr(self, "showing_past", False):
+            self.show_past()
+
+    def _compact_note(self, label, kind):
+        """A bubble went into the chat: the orb view shows its part of it."""
+        if self.loading:
+            return
+        if kind == "user":  # a new question: the last answer goes
+            self.compact_steps = []
+            self.compact_reply = None
+        elif kind == "step":
+            self.compact_steps = (self.compact_steps + [label])[-3:]
+        elif kind in ("hermes", "error"):
+            self.compact_reply = (label, kind)
+            if self.compact_reply_timer:
+                GLib.source_remove(self.compact_reply_timer)
+            self.compact_reply_timer = GLib.timeout_add_seconds(
+                COMPACT_REPLY_SECONDS, self._compact_reply_expired, label)
+        self._compact_refresh()
+
+    def _compact_reply_expired(self, label):
+        self.compact_reply_timer = 0
+        if self.compact_reply and self.compact_reply[0] is label and not self.busy:
+            self.compact_reply = None
+            self._compact_refresh()
+        return GLib.SOURCE_REMOVE
+
+    def _compact_refresh(self):
+        box = getattr(self, "compact_bubbles", None)
+        if box is None:
+            return
+        while (child := box.get_first_child()) is not None:
+            box.remove(child)
+
+        def add(text, *css):
+            label = Gtk.Label(label=text, wrap=True, xalign=0)
+            label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            # the window is as small as it can be: without this a wrapping
+            # label shrinks to one letter per line
+            label.set_width_chars(min(len(text), 32))
+            label.set_max_width_chars(38)
+            label.set_halign(Gtk.Align.START)
+            for name in css:
+                label.add_css_class(name)
+            box.append(label)
+            return label
+
+        if self.listening or self.transcript:
+            add(self.transcript or "Listening…",
+                *(("compact-you",) if self.transcript else ("compact-you", "empty")))
+        if self.busy:
+            for step in self.compact_steps:
+                add(step.get_label(), "compact-step")
+            if not self.compact_steps and self.compact_reply is None:
+                add("Thinking…", "compact-step")
+        if self.compact_reply is not None:
+            label, kind = self.compact_reply
+            text = md_plain(getattr(label, "raw", None) or label.get_label()).strip()
+            if len(text) > COMPACT_REPLY_CHARS:
+                text = text[:COMPACT_REPLY_CHARS].rsplit(" ", 1)[0] + " …"
+            if text:
+                bubble = add(text, "compact-reply", *(("error",) if kind == "error" else ()))
+                open_chat = Gtk.GestureClick()  # the whole answer: the chat
+                open_chat.connect("released", lambda *_: self.set_mini(False))
+                bubble.add_controller(open_chat)
+                bubble.set_tooltip_text("Open the chat")
+        box.set_visible(box.get_first_child() is not None)
+        if getattr(self, "mini", False):  # fit what's shown (Zen keeps the top-left corner)
+            GLib.idle_add(lambda: (self.set_default_size(1, 1), GLib.SOURCE_REMOVE)[1])
+
+    def _sync_call_icon(self):
+        icon = getattr(self, "compact_call", None)
+        if icon is None:
+            return
+        icon.set_icon_name("call-stop-symbolic" if self.in_call else "call-start-symbolic")
+        icon.set_tooltip_text("End the call" if self.in_call else "Live call")
+        if self.in_call:
+            icon.add_css_class("live")
+        else:
+            icon.remove_css_class("live")
+
+    def _write_state(self):
+        if not self.get_visible():
+            state = "hidden"
+        elif self.busy:
+            state = "busy"
+        elif self.listening or self.transcript:
+            state = "ready"  # B sends
+        else:
+            state = "open"
+        try:
+            with open(STATE_FILE, "w") as file:
+                file.write(state + "\n")
+            if self.busy:  # the bar offers Stop while this exists
+                open(BUSY_FILE, "w").close()
+            elif os.path.exists(BUSY_FILE):
+                os.unlink(BUSY_FILE)
+        except OSError:
+            pass
+        status = "working" if self.busy else "idle"
+        if status != getattr(self, "_board_status", None):  # the agents' shared board
+            self._board_status = status
+            try:
+                agents.board_update(SLUG, status=status,
+                                    task=(getattr(self, "last_question", "") or "")[:120]
+                                    if self.busy else "")
+            except OSError:
+                pass
+        if hasattr(self, "talk_button"):
+            self.talk_button.set_label("Stop listening" if self.listening else "Start listening")
+
+    def _set_status(self, text, listening=False):
+        self._write_state()
+        self.status.set_label(text)
+        if listening:
+            self.status.add_css_class("listening")
+        else:
+            self.status.remove_css_class("listening")
+
+    def _show_transcript(self):
+        self._write_state()
+        self._compact_refresh()
+        self.transcript_label.remove_css_class("reply")
+        if self.transcript:
+            self.transcript_label.set_label(self.transcript)
+            self.transcript_label.remove_css_class("empty")
+        elif getattr(self, "mini", False) and self.mini_reply and not self.listening:
+            self.transcript_label.set_label(self.mini_reply)
+            self.transcript_label.remove_css_class("empty")
+            self.transcript_label.add_css_class("reply")
+        else:
+            self.transcript_label.set_label(
+                "Listening…" if self.listening else "Say something…")
+            self.transcript_label.add_css_class("empty")
+
+    def _show_suggestions(self):
+        """A new conversation starts with a few things to try."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_valign(Gtk.Align.END)
+        box.set_vexpand(True)
+        title = Gtk.Label(label="Try asking", xalign=0)
+        title.add_css_class("suggest-title")
+        box.append(title)
+        for text in SUGGESTIONS:
+            button = Gtk.Button(label=text)
+            button.add_css_class("suggestion")
+            button.set_halign(Gtk.Align.START)
+            button.get_child().set_xalign(0)
+            button.connect("clicked", lambda _b, t=text: self._ask_suggestion(t))
+            box.append(button)
+        hint = Gtk.Label(label="Instant: open or close an app · close this · volume 30 · "
+                               "what's open · switch to Files · what time is it",
+                         xalign=0, wrap=True)
+        hint.add_css_class("suggest-hint")
+        box.append(hint)
+        self.suggestions = box
+        self.history.append(box)
+
+    def _ask_suggestion(self, text):
+        self.ask(text)
+        # the chip that had focus is gone: without this GTK focuses the new
+        # bubble's text and selects all of it
+        self.send_button.grab_focus()
+
+    def _add_bubble(self, text, kind):
+        if getattr(self, "suggestions", None) is not None:
+            self.history.remove(self.suggestions)
+            self.suggestions = None
+        if kind == "step":  # one line: typed Enter keys show as ⏎
+            text = text.replace("\r", "").replace("\n", "⏎")
+        label = Gtk.Label(label=text, wrap=True, xalign=0, selectable=True)
+        if kind == "hermes":  # Hermes writes markdown: show it formatted
+            set_reply_text(label, text)
+
+        label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        label.set_max_width_chars(52)
+        label.add_css_class(f"bubble-{kind}")
+        label.set_halign(Gtk.Align.END if kind == "user" else Gtk.Align.START)
+        self.history.append(label)
+        GLib.idle_add(self._scroll_to_end)
+        # keep the keyboard off the bubbles: a focused selectable label shows
+        # all its text selected
+        GLib.idle_add(lambda: (self.send_button.grab_focus(), False)[1])
+        self._compact_note(label, kind)
+        return label
+
+    def _scroll_to_end(self):
+        adjustment = self.scroller.get_vadjustment()
+        adjustment.set_value(adjustment.get_upper())
+        return GLib.SOURCE_REMOVE
+
+    # --- asking about one window ---------------------------------------------
+
+    def set_about(self, window_id):
+        """Ties the next question to a window (its ✦ button): "this" means it."""
+        window = None
+        if window_id is not None:
+            try:
+                with open(os.path.join(RUNTIME_DIR, "zen-windows.json")) as file:
+                    window = next((w for w in json.load(file)
+                                   if str(w.get("id")) == str(window_id)), None)
+            except (OSError, ValueError):
+                window = None
+        self.about = window
+        if window:
+            name = window.get("title") or window.get("app_id") or "this window"
+            self.about_chip.set_label(f"About: {name[:48]}  ×")
+        self.about_chip.set_visible(window is not None and not getattr(self, "mini", False))
+
+    def about_window(self, window_id):
+        """A window's ✦ button: open, about that window. Listening starts
+        when the user clicks the input field or Start listening."""
+        self.set_about(window_id)
+        self.summon()
+
+    # --- past conversations ---------------------------------------------------
+
+    def _clear_history(self):
+        while (child := self.history.get_first_child()) is not None:
+            self.history.remove(child)
+        self.suggestions = None
+        if hasattr(self, "compact_steps"):
+            self.compact_steps = []
+            self.compact_reply = None
+            self._compact_refresh()
+
+    def _restore_conversation(self):
+        """After a restart: the conversation still going, as it was."""
+        try:
+            with open(SESSION_FILE) as file:
+                state = json.load(file)
+        except (OSError, ValueError):
+            return GLib.SOURCE_REMOVE
+        if not state.get("name") or time.time() - state.get("last", 0) > NEW_CHAT_AFTER:
+            return GLib.SOURCE_REMOVE
+        messages = conversation_messages(state["name"], limit=30)
+        if messages:
+            self._clear_history()
+            self.loading = True
+            for role, text in messages:
+                self._add_bubble(text, "user" if role == "user" else "hermes")
+            self.loading = False
+        return GLib.SOURCE_REMOVE
+
+    def new_conversation(self):
+        """Start afresh: the next thing said begins a new conversation."""
+        if self.busy:
+            self.stop_task()
+        use_session(None)
+        self.showing_past = False
+        self.set_about(None)  # nothing from before carries into it
+        self.transcript = ""
+        self._show_transcript()
+        self._clear_history()
+        self._set_status("New conversation")
+
+    def show_past(self):
+        """The list of past conversations, in place of this one (pressed
+        again: back to this one)."""
+        if getattr(self, "showing_past", False):
+            self.showing_past = False
+            name = None
+            try:
+                with open(SESSION_FILE) as file:
+                    name = json.load(file).get("name")
+            except (OSError, ValueError):
+                pass
+            self._clear_history()
+            self.loading = True
+            for role, text in conversation_messages(name) if name else []:
+                self._add_bubble(text, "user" if role == "user" else "hermes")
+            self.loading = False
+            self._set_status("Click the field to speak")
+            return
+        if self.mini:
+            self.set_mini(False)
+        self.showing_past = True
+        self._clear_history()
+        self.history.append(self._fill_history())
+        self._set_status("Pick one to carry on")
+
+    def _fill_history(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title = Gtk.Label(label="Past conversations", xalign=0)
+        title.add_css_class("history-title")
+        box.append(title)
+        labels = conversation_labels()
+        hidden = set(labels["hidden"])
+        show_hidden = getattr(self, "show_hidden_conversations", False)
+        conversations = [c for c in past_conversations()
+                         if show_hidden or c[0] not in hidden]
+        if not conversations:
+            box.append(Gtk.Label(label="None yet", xalign=0))
+        current = None
+        try:
+            with open(SESSION_FILE) as file:
+                current = json.load(file).get("name")
+        except (OSError, ValueError):
+            pass
+        for name, last, first, asked, path in conversations:
+            line = Gtk.Box(spacing=2)
+            row = Gtk.Button(hexpand=True)
+            row.add_css_class("history-row")
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            when = time.strftime("%a %d %b, %H:%M", time.localtime(last))
+            top = Gtk.Label(label=f"{when} · {asked} asked" + (" · now" if name == current else "")
+                            + (" · before Atrium" if OLD_DB and path == OLD_DB else ""), xalign=0)
+            top.add_css_class("history-when")
+            said = Gtk.Label(label=labels["names"].get(name) or first or "(no words)", xalign=0)
+            said.set_ellipsize(Pango.EllipsizeMode.END)
+            said.set_max_width_chars(48)
+            inner.append(top)
+            inner.append(said)
+            row.set_child(inner)
+            row.connect("clicked", lambda _b, n=name, d=path: self.open_conversation(n, d))
+            line.append(row)
+            rename = Gtk.Button(icon_name="document-edit-symbolic", tooltip_text="Rename",
+                                valign=Gtk.Align.CENTER)
+            rename.add_css_class("history-action")
+            rename.connect("clicked", self._rename_conversation, line, name,
+                           labels["names"].get(name) or first or "")
+            line.append(rename)
+            is_hidden = name in hidden
+            hide = Gtk.Button(icon_name="view-reveal-symbolic" if is_hidden else "view-conceal-symbolic",
+                              tooltip_text="Show in the list" if is_hidden else "Hide from the list",
+                              valign=Gtk.Align.CENTER)
+            hide.add_css_class("history-action")
+            hide.connect("clicked", self._hide_conversation, name, not is_hidden)
+            line.append(hide)
+            box.append(line)
+        if hidden:
+            toggle = Gtk.Button(label=("Hide the hidden ones" if show_hidden
+                                       else f"Show hidden ({len(hidden)})"), halign=Gtk.Align.START)
+            toggle.add_css_class("history-toggle")
+            toggle.connect("clicked", self._toggle_hidden_conversations)
+            box.append(toggle)
+        return box
+
+    def _refill_history(self):
+        if not self.showing_past:
+            return
+        self._clear_history()
+        self.history.append(self._fill_history())
+
+    def _rename_conversation(self, _button, line, name, current):
+        """Rename in place: the row becomes a field; Enter keeps the name,
+        Escape (or an empty name) goes back to the first thing asked."""
+        while (child := line.get_first_child()) is not None:
+            line.remove(child)
+        entry = Gtk.Entry(text=current, hexpand=True, placeholder_text="A name for this conversation")
+        entry.add_css_class("history-rename")
+
+        def done(_entry=None, keep=True):
+            if keep:
+                labels = conversation_labels()
+                text = entry.get_text().strip()
+                if text:
+                    labels["names"][name] = text[:80]
+                else:
+                    labels["names"].pop(name, None)
+                save_conversation_labels(labels)
+            self._refill_history()
+        entry.connect("activate", done)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, keyval, _code, _state:
+                     (done(keep=False), True)[1] if keyval == Gdk.KEY_Escape else False)
+        entry.add_controller(keys)
+        line.append(entry)
+        entry.grab_focus()
+
+    def _hide_conversation(self, _button, name, hide):
+        labels = conversation_labels()
+        hidden = [n for n in labels["hidden"] if n != name]
+        if hide:
+            hidden.append(name)
+        labels["hidden"] = hidden
+        save_conversation_labels(labels)
+        self._refill_history()
+
+    def _toggle_hidden_conversations(self, _button):
+        self.show_hidden_conversations = not getattr(self, "show_hidden_conversations", False)
+        self._refill_history()
+
+    def open_conversation(self, name, path=ATRIUM_DB):
+        """Show a past conversation and carry on from it. One from before
+        Atrium can't be continued in place: a new one starts, told how the
+        old one went."""
+        self.showing_past = False
+        if self.busy:
+            self.stop_task()
+        if self.mini:
+            self.set_mini(False)
+        self._clear_history()
+        messages = conversation_messages(name, path=path)
+        self.loading = True
+        for role, text in messages:
+            self._add_bubble(text, "user" if role == "user" else "hermes")
+        self.loading = False
+        if path == ATRIUM_DB:
+            use_session(name)
+            self.carry_over = ""
+        else:
+            fresh = f"{HERMES_SESSION} {time.strftime('%Y-%m-%d %H:%M')}"
+            use_session(fresh)
+            self.carry_over = "\n".join(
+                f"{'User' if r == 'user' else 'You'}: {t[:400]}" for r, t in messages[-8:])
+        self._set_status("Carrying on this conversation")
+
+    # --- listening ----------------------------------------------------------
+
+    def listen(self, already_listening=False):
+        self.summon(expand=False)
+        if not already_listening:
+            self.stop_speaking()  # you talk, Atrium goes quiet
+        if self.busy:
+            return
+        self.listening = True
+        if self.about is None:  # pointing at a window while asking: it's "this"
+            pointed = pointed_window()
+            if pointed is not None:
+                self.set_about(pointed)
+        self.orb.state = "listening"
+        self._set_status("Listening…", listening=True)
+        self._show_transcript()
+        if not already_listening and not send_voice("ask-start"):
+            self.listening = False
+            self.orb.state = "idle"
+            self._add_bubble("The voice service (zen-voice) isn't running", "error")
+            self._set_status("Click the field to speak")
+
+    def listen_stop(self):
+        if not self.listening:
+            return
+        if not send_voice("ask-stop"):  # nothing to wait for
+            self.on_voice_event({"event": "stopped"})
+        # the last words are still being transcribed; "stopped" follows
+
+    def on_voice_event(self, event):
+        kind = event.get("event")
+        if (kind or "").startswith("live-"):
+            if self.live is not None:
+                self.on_live_event(self.live, event)
+            return
+        if kind == "saying":
+            self.speaking_reply = True
+        elif kind == "said":
+            self.speaking_reply = False
+        elif kind == "interrupted":  # talked over a reply: that's the next request
+            self.speaking_reply = False
+            if not self.listening:
+                self.listen(already_listening=True)
+        elif kind == "stop-word":  # "stop", "never mind"
+            self.pending_phrases = max(0, self.pending_phrases - 1)
+            self.transcript = ""
+            self.submit_requested = False
+            self.queued.clear()
+            if self.busy:
+                self.stop_task()
+            self.listen_stop()
+            self._set_status("Stopped")
+        elif kind == "level":
+            self.orb.set_level(event.get("value", 0.0))
+        elif kind == "speech":  # talking again: a call doesn't send yet
+            self._call_cancel_send()
+        elif kind == "transcribing":
+            self._call_cancel_send()
+            self.pending_phrases += 1
+        elif kind in ("phrase", "nothing"):
+            self.pending_phrases = max(0, self.pending_phrases - 1)
+            text = event.get("text", "").strip()
+            if text:
+                self.heard_words = True
+                self.transcript = f"{self.transcript} {text}".strip()
+                self._show_transcript()
+            self._maybe_submit()
+            if self.in_call and self.listening and self.transcript.strip():
+                # a pause after what you said: send it unless you go on
+                self._call_cancel_send()
+                self._call_send_timer = GLib.timeout_add(CALL_SEND_AFTER_MS, self._call_send)
+        elif kind == "stopped":
+            self.listening = False
+            self.orb.state = "idle"
+            if not self.busy:
+                self._set_status("B to send" if self.transcript else "Click the field to speak")
+            self._show_transcript()
+            self._maybe_submit()
+        elif kind == "error":
+            self._add_bubble(event.get("text", "Voice input failed"), "error")
+
+    # --- a live call ---------------------------------------------------------
+
+    def start_call(self):
+        """Hands-free: Hermes listens, sends what you said after a pause,
+        answers aloud (not listening meanwhile, so it doesn't hear itself),
+        then listens again, until End call."""
+        if self.in_call:
+            return
+        self.in_call = True
+        self._sync_call_icon()
+        self.call_button.set_label("End call")
+        self.call_button.remove_css_class("outline")
+        self.call_button.add_css_class("call-live")
+        self.summon()
+        if os.path.exists(OPENAI_KEY_FILE) and self._start_live():
+            return
+        if not self.busy:
+            self.listen()
+        self._set_call_status()
+
+    # --- a live call: OpenAI's realtime voice, Atrium does the work ---------
+
+    def _start_live(self):
+        if self.listening:
+            self.listen_stop()
+        self.stop_speaking()
+        session, fresh = current_session()
+        if fresh:
+            self._clear_history()
+        context = "" if fresh else conversation_context(session)
+        if not send_voice({"cmd": "call-start", "context": context}):
+            self._add_bubble("Live call couldn't start: the voice service (zen-voice) "
+                             "isn't running", "error")
+            return False
+        self.live = object()  # this call (the voice service runs it)
+        self.live_calls = []
+        self.talk_button.set_visible(False)  # a live call listens all the time
+        self._set_status("Live call · connecting…")
+        return True
+
+    def _live_send(self, message):
+        if self.live is None:
+            return
+        if "call_id" in message:
+            send_voice({"cmd": "call-answer", "call_id": message["call_id"],
+                        "output": message.get("output", "")})
+        elif "text" in message:
+            send_voice({"cmd": "call-text", "text": message["text"]})
+
+    def on_live_event(self, live, event):
+        if live is not self.live:  # an earlier call's last words
+            return GLib.SOURCE_REMOVE
+        kind = event.get("event")
+        if kind == "level":
+            self.orb.set_level(event.get("value", 0.0))
+        elif kind == "live-state":
+            state = event.get("state")
+            if state == "ended":
+                self.live = None
+                if self.in_call:
+                    self.end_call()
+                return GLib.SOURCE_REMOVE
+            if not self.busy:
+                self.orb.state = "thinking" if state in ("thinking", "working", "connecting") \
+                    else "listening"
+            label = {"connecting": "connecting…", "listening": "listening", "hearing": "hearing you",
+                     "thinking": "thinking", "speaking": "speaking",
+                     "working": f"{NAME} is on it"}.get(state, state)
+            self._set_status(f"Live call · {label}", listening=state in ("listening", "hearing"))
+        elif kind == "live-heard":
+            self._add_bubble(event.get("text", ""), "user")
+            self.voice_unsent = getattr(self, "voice_unsent", []) + [f"User: {event.get('text', '')}"]
+        elif kind == "live-said":
+            if not event.get("after_tool"):  # Atrium's own answer is already shown
+                self._add_bubble(event.get("text", ""), "hermes")
+                self.voice_unsent = getattr(self, "voice_unsent", []) + [
+                    f"{NAME} (voice): {event.get('text', '')}"]
+        elif kind == "live-delegate":
+            self.live_calls.append(event.get("call_id"))
+            self.skip_user_bubble = True
+            self.ask(event.get("request") or "")
+        elif kind == "live-stop":  # "stop" / changed their mind while Atrium works
+            self.queued.clear()
+            self.stop_task()
+        elif kind == "live-error":
+            self._add_bubble(event.get("text", "Live call problem"), "error")
+        return GLib.SOURCE_REMOVE
+
+    def _deliver(self, text):
+        """An answer is ready: on a live call it goes back to the voice
+        (which says it); otherwise Hermes's voice says it."""
+        record.add("assistant", text, "atrium", agent=SLUG)
+        if self.live_calls:
+            self._live_send({"call_id": self.live_calls.pop(0), "output": text})
+        else:
+            self.speak(text, force=self.in_call)
+
+    def end_call(self):
+        if not self.in_call:
+            return
+        self.in_call = False
+        live, self.live = self.live, None
+        if live is not None:
+            send_voice("call-end")
+        self.live_calls = []
+        self.talk_button.set_visible(True)
+        self._call_cancel_send()
+        if self._call_resume_timer:
+            GLib.source_remove(self._call_resume_timer)
+            self._call_resume_timer = 0
+        if self.listening:
+            self.listen_stop()
+        self.stop_speaking()
+        self._sync_call_icon()
+        self.call_button.set_label("Call")
+        self.call_button.remove_css_class("call-live")
+        self.call_button.add_css_class("outline")
+        if not self.busy:
+            self._set_status("Call ended")
+
+    def _set_call_status(self):
+        if not self.in_call:
+            return
+        if self.listening:
+            self._set_status("On a call · listening", listening=True)
+        elif self.busy:
+            self._set_status("On a call · thinking")
+        else:
+            self._set_status("On a call · speaking")
+
+    def _call_cancel_send(self):
+        if self._call_send_timer:
+            GLib.source_remove(self._call_send_timer)
+            self._call_send_timer = 0
+
+    def _call_send(self):
+        self._call_send_timer = 0
+        if self.in_call and self.listening and not self.pending_phrases and self.transcript.strip():
+            self.submit()
+            self._set_call_status()
+        return GLib.SOURCE_REMOVE
+
+    def _call_listen_after_speech(self):
+        """Once the answer has been said, listen again."""
+        if self.live is not None:  # a live call listens all the time
+            return
+        if self._call_resume_timer:
+            GLib.source_remove(self._call_resume_timer)
+
+        def check():
+            if not self.in_call:
+                self._call_resume_timer = 0
+                return GLib.SOURCE_REMOVE
+            if self.busy or self.speaking_reply:
+                return GLib.SOURCE_CONTINUE  # still answering
+            self._call_resume_timer = 0
+            if not self.listening:
+                self.listen()
+                self._set_call_status()
+            return GLib.SOURCE_REMOVE
+
+        self._set_call_status()
+        self._call_resume_timer = GLib.timeout_add(150, check)
+
+    # --- talking to Hermes ----------------------------------------------------
+
+    def submit(self):
+        if self.live is not None and not self.listening and self.transcript.strip():
+            text, self.transcript = self.transcript.strip(), ""
+            self._show_transcript()
+            self._add_bubble(text, "user")
+            self._live_send({"text": text})
+            return
+        if self.busy:  # queue what's typed; it's sent when this answer ends
+            if not self.listening and self.transcript.strip():
+                text, self.transcript = self.transcript, ""
+                self._show_transcript()
+                self.ask(text)
+            return
+        self.submit_requested = True
+        if self.listening:
+            self.listen_stop()
+        self._maybe_submit()
+
+    def ask(self, text):
+        """Ask Hermes a typed question (e.g. from the launcher's search).
+        While Hermes is answering, it waits its turn instead of being lost."""
+        if not text.strip():
+            return
+        if self.busy:
+            self.queued.append(text.strip())
+            self._set_status(f"Next: {text.strip()[:40]}")
+            return
+        if self.listening:
+            self.listen_stop()
+        self.transcript = text.strip()
+        self.pending_phrases = 0
+        self.submit_requested = True
+        self._maybe_submit()
+
+    def _maybe_submit(self):
+        if not self.submit_requested or self.listening or self.pending_phrases:
+            return  # wait for the last words
+        self.submit_requested = False
+        text = self.transcript.strip()
+        if not text:
+            return
+        self.transcript = ""
+        self._show_transcript()
+        if getattr(self, "showing_past", False):  # asked something instead of picking
+            self.showing_past = False
+            self._clear_history()
+        session, fresh = current_session()
+        if fresh:  # a new conversation: the old one's bubbles go
+            while (child := self.history.get_first_child()) is not None:
+                self.history.remove(child)
+            self.suggestions = None
+        about = self.about
+        self.set_about(None)
+        if self.skip_user_bubble:  # handed over by a call: its words are recorded already
+            self.skip_user_bubble = False
+        else:
+            self._add_bubble(text, "user")
+            record.add("user", text, "spoken" if getattr(self, "heard_words", False) else "typed",
+                       session, agent=SLUG)
+        self.heard_words = False
+        self.last_question = text
+        self.asked_at = time.monotonic()
+        self.reply_label = None
+        self.busy = True
+        self.stopping = False
+        self.send_button.set_label("Stop")
+        self.orb.state = "thinking"
+        self._set_status("Thinking…")
+        self._compact_refresh()
+        if quick_plan(text) is not None:  # a plain command: no model needed
+            def work():
+                try:
+                    reply = quick_run(text, about)
+                except Exception:  # noqa: BLE001 - anything odd: Hermes decides
+                    reply = None
+                if reply is None:
+                    GLib.idle_add(self._start_hermes, text, about, session)
+                else:
+                    GLib.idle_add(self._quick_done, reply)
+            threading.Thread(target=work, daemon=True).start()
+            return
+        self._start_hermes(text, about, session)
+
+    def _start_hermes(self, text, about, session):
+        done = getattr(self, "quick_done_log", [])
+        if done:  # done on the spot since Hermes last heard from us
+            text = ("[Done just now without you: " + "; ".join(done[-4:]) + "]\n" + text)
+            self.quick_done_log = []
+        said = getattr(self, "voice_unsent", [])
+        if said:  # the live call so far, which Hermes's own history doesn't have
+            text = ("[Said in the live call since your last answer:\n" + "\n".join(said[-12:])
+                    + "]\n" + text)
+            self.voice_unsent = []
+        carry = getattr(self, "carry_over", "")
+        if carry:  # reopened from before Atrium: how it went, once
+            text = f"[Continuing an earlier conversation; the end of it went:\n{carry}]\n" + text
+            self.carry_over = ""
+        others = agents_note()
+        if others:  # the other agents: who's busy with what, and their messages
+            text = others + text
+        if about:  # the window it's about goes with the question
+            text = (f"[The user is asking about window {about['id']} "
+                    f"({about.get('app_id')} \"{about.get('title', '')}\"): "
+                    f"\"this\" or \"it\" means that window.]\n" + text)
+        threading.Thread(target=self._ask_hermes, args=(text, session), daemon=True).start()
+        return GLib.SOURCE_REMOVE
+
+    def _quick_done(self, reply):
+        """A command done on the spot: say so, like Hermes would."""
+        self.reply_label = self._add_bubble(reply, "hermes")
+        self.quick_done_log = getattr(self, "quick_done_log", []) + [
+            f"\"{self.last_question}\" -> {reply}"]
+        took = Gtk.Label(label=f"{time.monotonic() - self.asked_at:.1f} s · instant", xalign=0)
+        took.add_css_class("reply-time")
+        took.set_halign(Gtk.Align.START)
+        self.history.append(took)
+        self.busy = False
+        self.compact_steps = []
+        self._compact_refresh()
+        self.send_button.set_label("Send")
+        self.orb.state = "idle"
+        self._set_status("Click the field to reply")
+        if self.mini:  # shown in the field for a few seconds
+            self.mini_reply = md_plain(reply)
+            self._show_transcript()
+            shown = self.mini_reply
+            GLib.timeout_add_seconds(6, lambda: (
+                setattr(self, "mini_reply", "") if self.mini_reply == shown else None,
+                self._show_transcript())[-1] and False)
+        self._deliver(md_plain(reply))
+        if self.queued:
+            self.ask(self.queued.pop(0))
+        elif self.in_call:
+            self._call_listen_after_speech()
+        return GLib.SOURCE_REMOVE
+
+    def _ask_hermes(self, text, session):
+        # --max-turns: this session once stored a cap of 2 tool turns, too few
+        # for "look, then act"
+        command = ["hermes", "-p", SLUG, "chat", "--query-file", "-", "--format", "stream-json",
+                   "-c", session, "--create-if-missing", "--max-turns", "30"]
+        self.last_question = text
+        run = run_settings()  # the ⋯ menu's model and thinking level
+        if run["model"]:
+            command += ["-m", run["model"]]
+        if run["reasoning"]:
+            command += ["--reasoning", run["reasoning"]]
+        env = dict(os.environ)
+        env.pop("GDK_DEBUG", None)
+        env["ZEN_AGENT_BY"] = NAME  # its steps on the desktop are labelled with its name
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, env=env)
+            self.process = process
+            process.stdin.write((ZEN_NOTE + desktop_now() if AGENT["desktop"] else PANEL_NOTE) + text)
+            process.stdin.close()
+            for line in process.stdout:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                GLib.idle_add(self._on_hermes_event, event)
+            error = process.stderr.read().strip()
+            code = process.wait()
+            if self.stopping:
+                GLib.idle_add(self._on_hermes_event, {"type": "stopped"})
+            elif code != 0:
+                lines = [line for line in error.splitlines()
+                         if line.strip() and not line.startswith("session_id:")]
+                GLib.idle_add(self._on_hermes_event,
+                              {"type": "error", "error": lines[-1] if lines else f"Hermes stopped (exit {code})"})
+        except OSError as failure:
+            told = ("The assistant isn't set up yet. Open a terminal and run: atrium-setup"
+                    if isinstance(failure, FileNotFoundError) else str(failure))
+            GLib.idle_add(self._on_hermes_event, {"type": "error", "error": told})
+        GLib.idle_add(self._on_hermes_done)
+
+    def _on_hermes_event(self, event):
+        kind = event.get("type")
+        if kind == "text":
+            chunk = event.get("text", "")
+            if self.reply_label is None:
+                chunk = chunk.lstrip()
+                if not chunk:
+                    return  # no bubble for leading blank lines
+                self.reply_label = self._add_bubble(chunk, "hermes")
+            else:
+                set_reply_text(self.reply_label, self.reply_label.raw + chunk)
+                self._compact_refresh()
+            GLib.idle_add(self._scroll_to_end)
+        elif kind in ("tool_use", "tool", "tool_call", "tool_start"):
+            name = event.get("name") or event.get("tool") or "a tool"
+            self.last_step = self._add_bubble(step_text(name, event.get("input") or {}), "step")
+            self.last_step_tool = name
+            self.last_step_at = time.time()
+            self.reply_label = None
+        elif kind == "tool_result" and getattr(self, "last_step", None) is not None:
+            # the agent wrote what it actually did (with names, not refs)
+            acted = False
+            try:
+                with open(os.path.join(RUNTIME_DIR, "zen-agent-activity.json")) as f:
+                    activity = json.load(f)
+                if activity.get("by") not in (None, "Hermes"):
+                    activity = {}  # another AI acting at the same time, not this step
+                if activity.get("ts", 0) >= self.last_step_at - 0.5 and activity.get("text"):
+                    self.last_step.set_label("→ " + activity["text"])
+                    self._compact_refresh()
+                    acted = True  # it changed something (looking isn't announced)
+            except (OSError, ValueError):
+                activity = {}
+            step, self.last_step = self.last_step, None
+            window = activity.get("window")
+            if window is None and acted and self.last_step_tool.rsplit("_", 1)[-1] in ("launch", "open"):
+                window = "focused"  # announced before the app existed: it's the one in focus now
+            self._refresh_thumb(window, step if acted else None)
+        elif kind == "result":
+            if event.get("error"):
+                self._add_bubble(event["error"], "error")
+            elif self.reply_label is None and event.get("text"):
+                self.reply_label = self._add_bubble(event["text"].strip(), "hermes")
+        elif kind == "error":
+            self._add_bubble(event.get("error", "Hermes failed"), "error")
+        elif kind == "stopped":
+            self._add_bubble("■ Stopped", "step")
+            self.last_step = None
+        return GLib.SOURCE_REMOVE
+
+    def _refresh_thumb(self, window_id=None, step=None):
+        """Show the window Hermes just acted in; with a step, also keep a
+        small picture of it under that step in the history."""
+        try:
+            with open(os.path.join(RUNTIME_DIR, "zen-windows.json")) as f:
+                windows = [w for w in json.load(f) if w.get("kind", "app") == "app"]
+        except (OSError, ValueError):
+            return
+        if window_id == "focused":
+            target = next((w for w in windows if w.get("focused")), None)
+        else:
+            target = next((w for w in windows if w["id"] == window_id), None)
+        if target is None:  # a step outside any window (files, shell): keep the last picture
+            return
+
+        self.step_shots = getattr(self, "step_shots", 0) + 1
+        number = self.step_shots
+
+        def capture():
+            path = os.path.join(RUNTIME_DIR, f"zen-hermes-step-{number % 30}.png")
+            try:
+                subprocess.run([ZEN_AGENT, "screenshot", f"window={target['id']}", f"path={path}"],
+                               capture_output=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                return
+            if os.path.exists(path):
+                GLib.idle_add(self._show_thumb, path, target.get("title") or "")
+                if step is not None:
+                    GLib.idle_add(self._add_step_thumb, step, path, target["id"], number)
+        threading.Thread(target=capture, daemon=True).start()
+
+    def _add_step_thumb(self, step, path, window_id, number):
+        """A small picture of the window right after this step; click it to
+        bring that window to the front."""
+        if step.get_parent() is not self.history:
+            return GLib.SOURCE_REMOVE  # the history was cleared meanwhile
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, STEP_THUMB_WIDTH,
+                                                             STEP_THUMB_HEIGHT, True)
+        except GLib.Error:
+            return GLib.SOURCE_REMOVE
+        picture = Gtk.Picture.new_for_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+        picture.set_can_shrink(False)
+        picture.set_halign(Gtk.Align.START)
+        picture.add_css_class("step-thumb")
+        picture.set_tooltip_text("Show this window")
+        picture.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_: subprocess.Popen(
+            [ZEN_AGENT, "focus", f"window={window_id}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        picture.add_controller(click)
+        self.history.insert_child_after(picture, step)
+        GLib.idle_add(self._scroll_to_end)
+        return GLib.SOURCE_REMOVE
+
+    def _show_thumb(self, path, title):
+        try:
+            # scaled down first: a picture asks for its full size otherwise
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, THUMB_WIDTH, THUMB_HEIGHT, True)
+            texture = Gdk.Texture.new_for_pixbuf(pixbuf)
+        except GLib.Error:
+            return GLib.SOURCE_REMOVE
+        self.thumb.set_paintable(texture)
+        self.thumb_label.set_label(title)
+        self.thumb_frame.set_visible(True)
+        return GLib.SOURCE_REMOVE
+
+    def stop_task(self):
+        """Stop what Hermes is doing now (and forget queued questions). A
+        step already under way finishes; nothing after it starts."""
+        self.queued.clear()
+        self.stop_speaking()
+        process = self.process
+        if not self.busy or process is None or self.stopping:
+            return
+        self.stopping = True
+        self._set_status("Stopping…")
+        try:
+            process.send_signal(signal.SIGINT)
+        except OSError:
+            return
+
+        def make_sure():
+            if process.poll() is None:
+                process.kill()
+            return GLib.SOURCE_REMOVE
+        GLib.timeout_add(1500, make_sure)
+
+    def _on_hermes_done(self):
+        self.busy = False
+        self.process = None
+        self.compact_steps = []
+        self._compact_refresh()
+        self.send_button.set_label("Send")
+        self.orb.state = "idle"
+        self._set_status("Click the field to reply")
+        if self.reply_label is not None:
+            plain = md_plain(getattr(self.reply_label, "raw", self.reply_label.get_label()))
+            self._deliver(plain)
+            self._add_pin_button(plain)
+        elif self.live_calls:
+            self._deliver("The desktop agent didn't come back with an answer.")
+        if self.queued:
+            self.ask(self.queued.pop(0))
+        elif self.in_call:
+            self._call_listen_after_speech()
+        return GLib.SOURCE_REMOVE
+
+    def _add_pin_button(self, text):
+        """Under a finished reply: keep it as a note pinned in the room."""
+        text = text.strip()
+        if not text:
+            return
+        button = Gtk.Button()
+        content = Gtk.Box(spacing=6)
+        content.append(Gtk.Image.new_from_icon_name("view-pin-symbolic"))
+        caption = Gtk.Label(label="Pin as note")
+        content.append(caption)
+        button.set_child(content)
+        button.add_css_class("reply-action")
+        button.set_halign(Gtk.Align.START)
+        button.set_focus_on_click(False)
+        title = (getattr(self, "last_question", "") or NAME).strip()
+        title = title if len(title) <= 40 else title[:39].rstrip() + "…"
+
+        def pin(_button):
+            try:
+                subprocess.Popen([ZEN_NOTE_APP, "--title", title, "--by", NAME, "--add", text],
+                                 start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                return
+            caption.set_label("Pinned")
+            button.set_sensitive(False)
+
+        button.connect("clicked", pin)
+        row = Gtk.Box(spacing=8)
+        row.append(button)
+        copy = Gtk.Button()
+        copy_box = Gtk.Box(spacing=6)
+        copy_box.append(Gtk.Image.new_from_icon_name("edit-copy-symbolic"))
+        copy_caption = Gtk.Label(label="Copy")
+        copy_box.append(copy_caption)
+        copy.set_child(copy_box)
+        copy.add_css_class("reply-action")
+        copy.set_focus_on_click(False)
+
+        def copy_reply(_button):
+            # wl-copy: GTK's own clipboard needs keyboard focus, which a
+            # controller tap on the panel doesn't always give
+            try:
+                subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE, text=True,
+                                 start_new_session=True).communicate(text, timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                return
+            copy_caption.set_label("Copied")
+        copy.connect("clicked", copy_reply)
+        row.append(copy)
+        asked_at = getattr(self, "asked_at", None)
+        if asked_at is not None:  # how long the answer took, to spot slow ones
+            took = Gtk.Label(label=f"{time.monotonic() - asked_at:.1f} s")
+            took.add_css_class("reply-time")
+            took.set_valign(Gtk.Align.CENTER)
+            row.append(took)
+        self.history.append(row)
+        GLib.idle_add(self._scroll_to_end)
+
+    def speak(self, text, force=False):
+        """Say a reply aloud: only on a call (force). Chatting in the panel
+        (typed or asked by voice) is read, never read out: the user asked
+        for voice only when they press Call."""
+        if not force:
+            return
+        self.stop_speaking()
+        text = re.sub(r"[*_`#>]", "", text).strip()
+        if not text:
+            return
+        if send_voice({"cmd": "say", "text": text[:1200 if force else 600]}):
+            self.speaking_reply = True
+
+    def stop_speaking(self):
+        if self.speaking_reply:
+            send_voice("hush")
+        self.speaking_reply = False
+
+    # --- showing and hiding ---------------------------------------------------
+
+    def summon(self, expand=True):
+        if expand and self.get_visible() and self.mini:  # asked for again: the full view
+            self.set_mini(False)
+        if not self.get_visible():
+            self.present()
+            self.send_button.grab_focus()  # not a bubble (it would show selected)
+        self._write_state()
+
+    def dismiss(self):
+        self.end_call()
+        if self.listening:
+            self.listen_stop()
+        self.set_visible(False)
+        self._write_state()
+
+    def _build_options(self):
+        """The ⋯ menu: Hermes's own controls (model, reasoning) and a retry
+        and copy for this conversation."""
+        button = Gtk.MenuButton(icon_name="view-more-symbolic", valign=Gtk.Align.START,
+                                tooltip_text="Model, voice and more")
+        button.add_css_class("hermes-ghost")
+        popover = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+        settings = run_settings()
+
+        title = Gtk.Label(label="Model", xalign=0)
+        title.add_css_class("history-title")
+        box.append(title)
+        default = profile_model()
+        self.model_entry = Gtk.Entry(text=settings["model"], width_chars=26,
+                                     placeholder_text=f"{default or 'The profile'}'s default")
+        self.model_entry.set_tooltip_text("Any model Hermes knows; empty for this agent's own")
+        self.model_entry.connect("activate", lambda *_: (self._save_run(), popover.popdown()))
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", lambda *_: self._save_run())
+        self.model_entry.add_controller(focus)
+        box.append(self.model_entry)
+
+        title = Gtk.Label(label="Thinking", xalign=0)
+        title.add_css_class("history-title")
+        title.set_margin_top(6)
+        box.append(title)
+        names = ["Model's default", "None", "Low", "Medium", "High"]
+        self.reasoning_drop = Gtk.DropDown.new_from_strings(names)
+        level = settings["reasoning"]
+        self.reasoning_drop.set_selected(REASONING_LEVELS.index(level)
+                                         if level in REASONING_LEVELS else 0)
+        self.reasoning_drop.connect("notify::selected", lambda *_: self._save_run())
+        box.append(self.reasoning_drop)
+
+        # the agent's voice (calls and spoken replies), saved in agents.json
+        title = Gtk.Label(label="Voice", xalign=0)
+        title.add_css_class("history-title")
+        title.set_margin_top(6)
+        box.append(title)
+        voices = list(agents.ALL_VOICES)
+        self.voice_drop = Gtk.DropDown.new_from_strings([v.capitalize() for v in voices])
+        self.voice_drop.set_tooltip_text(f"{NAME}'s voice on calls and when it speaks a reply")
+        try:
+            current = agents.voice_of(SLUG)
+        except Exception:  # noqa: BLE001
+            current = voices[0]
+        self.voice_drop.set_selected(voices.index(current) if current in voices else 0)
+        self.voice_drop.connect("notify::selected", lambda *_: self._save_voice())
+        box.append(self.voice_drop)
+
+        separator = Gtk.Separator()
+        separator.set_margin_top(6)
+        separator.set_margin_bottom(2)
+        box.append(separator)
+        for label, action in (("Ask the last question again", self.retry_last),
+                              ("Copy this conversation", self.copy_conversation)):
+            item = Gtk.Button(label=label)
+            item.add_css_class("flat")
+            item.get_child().set_xalign(0)
+            item.connect("clicked", lambda _b, act=action: (popover.popdown(), act()))
+            box.append(item)
+        popover.set_child(box)
+        button.set_popover(popover)
+        return button
+
+    def _save_run(self):
+        model = self.model_entry.get_text().strip()
+        level = REASONING_LEVELS[self.reasoning_drop.get_selected()] \
+            if self.reasoning_drop.get_selected() < len(REASONING_LEVELS) else ""
+        if {"model": model, "reasoning": level} != run_settings():
+            save_run_settings({"model": model, "reasoning": level})
+            bits = [model or "own model"] + ([f"thinking {level}"] if level else [])
+            self._set_status("Next answers: " + ", ".join(bits))
+
+    def _save_voice(self):
+        """Saves the picked voice for this agent and lets the user hear it."""
+        index = self.voice_drop.get_selected()
+        if index >= len(agents.ALL_VOICES):
+            return
+        voice = agents.ALL_VOICES[index]
+        try:
+            if voice == agents.voice_of(SLUG):
+                return
+            agents.set_voice(SLUG, voice)
+        except (OSError, ValueError) as error:
+            self._set_status(f"Couldn't save the voice: {error}")
+            return
+        self._set_status(f"Voice: {voice.capitalize()}")
+        if not self.in_call:  # a short sample, unless a call has the floor
+            send_voice({"cmd": "say", "text": f"Hi, I'm {NAME}. This is my voice now."})
+
+    def retry_last(self):
+        question = getattr(self, "last_question", "")
+        if not question:
+            self._set_status("Nothing asked yet")
+            return
+        self.ask(question)
+
+    def copy_conversation(self):
+        lines = []
+
+        def walk(widget):
+            child = widget.get_first_child()
+            while child is not None:
+                if isinstance(child, Gtk.Label) and child.get_text().strip():
+                    lines.append(child.get_text().strip())
+                elif not isinstance(child, Gtk.Button):
+                    walk(child)
+                child = child.get_next_sibling()
+        walk(self.history)
+        if not lines:
+            self._set_status("Nothing to copy yet")
+            return
+        subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE, text=True,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL).communicate("\n\n".join(lines))
+        self._set_status("Conversation copied")
+
+    def _on_key(self, _controller, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.dismiss()
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.submit()
+            return True
+        return False
+
+
+STEP_VERBS = {
+    "state": "Looking around", "windows": "Checking windows", "snapshot": "Reading",
+    "read": "Reading", "find": "Looking for", "inspect": "Inspecting",
+    "click": "Clicking", "double_click": "Opening", "right_click": "Right-clicking",
+    "click_at": "Clicking", "set_text": "Typing", "type": "Typing", "key": "Pressing",
+    "toggle": "Switching", "select": "Selecting", "set_value": "Setting",
+    "menu": "Choosing", "scroll": "Scrolling", "scroll_to": "Scrolling to",
+    "focus": "Focusing", "launch": "Opening", "open": "Opening", "window": "Arranging",
+    "arrange": "Arranging windows", "wait": "Waiting for", "events": "Watching",
+    "do": "Doing", "macro": "Running", "fill": "Filling in", "browser": "Browsing",
+    "clipboard": "Using the clipboard", "notify": "Notifying", "volume": "Volume",
+    "media": "Media", "shell": "Running", "screenshot": "Taking a screenshot",
+    "apps": "Looking up apps", "home": "Opening Home",
+    "ocr": "Reading", "click_text": "Clicking", "wait_text": "Waiting for",
+    "undo": "Undoing", "notifications": "Checking notifications",
+    "tool_search": "Finding the right tool", "tool_describe": "Checking a tool",
+}
+
+
+def step_text(name, args):
+    """A tool call as a short line for the panel: "Clicking “7”"."""
+    short = name.split("__")[-1]
+    if short.startswith("zen_"):
+        short = short[4:]
+    if short == "tool_call":
+        # Hermes's bridge to deferred tools, calls = [{name, arguments}]:
+        # show the tools it calls
+        calls = [c for c in (args.get("calls") or []) if isinstance(c, dict) and c.get("name")]
+        if calls:
+            lines = [step_text(str(c["name"]), c.get("arguments") if isinstance(c.get("arguments"), dict) else {})
+                     for c in calls[:3]]
+            return "\n".join(lines) + (f"\n→ and {len(calls) - 3} more" if len(calls) > 3 else "")
+        return "→ Using a tool"
+    if short in ("tool_search", "tool_describe"):
+        return "→ " + STEP_VERBS[short]
+    verb = STEP_VERBS.get(short)
+    if verb is None:
+        return "→ " + short.replace("_", " ")
+    if short == "do":
+        steps = args.get("steps") or []
+        return f"→ Doing {len(steps)} steps" if isinstance(steps, list) else "→ Doing several steps"
+    if short == "browser":
+        action = args.get("action", "state")
+        if args.get("url"):
+            return f"→ Opening {str(args['url'])[:40]}"
+        return f"→ Browser: {action}"
+    if short == "fill":
+        fields = args.get("fields") or {}
+        return f"→ Filling in {', '.join(list(fields)[:3])}" if isinstance(fields, dict) and fields else "→ Filling in a form"
+    detail = ""
+    for key in ("app", "ref", "text", "keys", "path", "query", "target", "action", "name", "window", "url", "command"):
+        value = args.get(key)
+        if value not in (None, "", []):
+            value = " ".join(map(str, value)) if isinstance(value, list) else str(value)
+            if key == "ref" and value[:1] == "e" and value[1:].isdigit():
+                continue  # refs mean nothing to people
+            detail = f" “{value[:36]}”" if key not in ("action", "window") else f" {value[:36]}"
+            break
+    return f"→ {verb}{detail}"
+
+
+# Sent ahead of every request from the panel (Hermes's memory is too small to
+# hold this, and it doesn't read MCP server instructions).
+ZEN_NOTE_APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "notes", "zen-note")
+# --- Hermes's markdown, shown formatted ---------------------------------------
+
+def _md_inline(text, markup):
+    if markup:
+        text = GLib.markup_escape_text(text)
+    if markup:  # [label](url): a link you can tap; plain: just the label
+        text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2"><u>\1</u></a>', text)
+    else:
+        text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1", text)
+    bold, italic, code = (("<b>", "</b>"), ("<i>", "</i>"), ("<tt>", "</tt>")) if markup \
+        else (("", ""), ("", ""), ("", ""))
+    text = re.sub(r"`([^`\n]+)`", code[0] + r"\1" + code[1], text)
+    text = re.sub(r"\*\*(\S(?:.*?\S)?)\*\*|__(\S(?:.*?\S)?)__",
+                  lambda m: bold[0] + (m.group(1) or m.group(2)) + bold[1], text)
+    text = re.sub(r"(?<![*\w])\*(\S(?:[^*\n]*?\S)?)\*(?![*\w])",
+                  italic[0] + r"\1" + italic[1], text)
+    return text
+
+
+def _md(text, markup):
+    lines, in_code = [], False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            body = GLib.markup_escape_text(line) if markup else line
+            lines.append(f"<tt>{body}</tt>" if markup else body)
+            continue
+        heading = re.match(r"#{1,6}\s+(.*)", stripped)
+        bullet = re.match(r"[-*•+]\s+(.*)", stripped)
+        number = re.match(r"(\d+)[.)]\s+(.*)", stripped)
+        indent = "    " if line[:1] in (" ", "\t") and (bullet or number) else ""
+        if heading:
+            body = _md_inline(heading.group(1), markup)
+            lines.append(f"<b>{body}</b>" if markup else body)
+        elif bullet:
+            lines.append(f"{indent}•  " + _md_inline(bullet.group(1), markup))
+        elif number:
+            lines.append(f"{indent}{number.group(1)}.  " + _md_inline(number.group(2), markup))
+        elif re.fullmatch(r"[-*_]{3,}", stripped):
+            lines.append("")
+        else:
+            lines.append(_md_inline(line, markup))
+    return "\n".join(lines).strip("\n")
+
+
+def md_markup(text):
+    return _md(text, True)
+
+
+def md_plain(text):
+    """For speech and notes: the words, without markdown's marks."""
+    return _md(text, False)
+
+
+def set_reply_text(label, raw):
+    label.raw = raw
+    markup = md_markup(raw)
+    try:
+        # GTK handles <a> itself; Pango alone doesn't know it
+        Pango.parse_markup(re.sub(r"</?a\b[^>]*>", "", markup), -1, "\0")
+        label.set_markup(markup)
+    except GLib.Error:
+        label.set_text(md_plain(raw))
+
+
+# --- plain commands, done without the model --------------------------------
+# "open files", "close this", "volume 30", "what time is it", "17 times 3":
+# about 0.3 s instead of 5-8 s. Anything else, or anything that fails, goes
+# to Hermes as before.
+
+QUICK_POLITE = re.compile(r"^(?:(?:ok(?:ay)?|hey|hi)\s+)?(?:hermes[,\s]+)?(?:(?:please|can you|could you|would you)\s+)*")
+NUMBER_WORDS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+                "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+                "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+                "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90, "hundred": 100}
+
+
+def quick_clean(text):
+    t = text.lower().strip().rstrip(".!?").strip()
+    t = QUICK_POLITE.sub("", t)
+    return re.sub(r"\s+please$", "", t).strip()
+
+
+def quick_maths(t):
+    t = re.sub(r"^(?:what(?:'s| is)|how much is|calculate|work out)\s+", "", t)
+    for words, sign in ((r"multiplied by|times|×|\bx\b", "*"), (r"divided by|over|÷", "/"),
+                        (r"plus", "+"), (r"minus", "-")):
+        t = re.sub(words, f" {sign} ", t)
+    t = t.replace(",", "")
+    if not re.fullmatch(r"[\d\s.+\-*/()]+", t) or not re.search(r"\d\s*[-+*/]\s*[\d(]", t):
+        return None
+    import ast
+    import operator
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+           ast.Div: operator.truediv, ast.USub: operator.neg}
+
+    def value(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            return ops[type(node.op)](value(node.left), value(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](value(node.operand))
+        raise ValueError("not plain arithmetic")
+    try:
+        result = value(ast.parse(t.strip(), mode="eval").body)
+    except (ValueError, SyntaxError, ZeroDivisionError, RecursionError):
+        return None
+    if isinstance(result, float):
+        result = int(result) if result.is_integer() else round(result, 6)
+    return f"{result:,}" if isinstance(result, int) else f"{result}"
+
+
+def quick_plan(text):
+    """What a plain command asks for, or None for Hermes: (kind, argument)."""
+    t = quick_clean(text)
+    if re.fullmatch(r"what(?:'s| is) the time(?: now)?|what time is it(?: now)?", t):
+        return ("time", None)
+    if re.fullmatch(r"what(?:'s| is) (?:the )?(?:date|day)(?: today)?|what day is (?:it|today)", t):
+        return ("date", None)
+    found = re.fullmatch(r"(?:set |turn )?(?:the )?volume (?:to |at )?(\w+)(?: ?%| percent)?", t)
+    if found:
+        level = found.group(1)
+        level = NUMBER_WORDS.get(level, level)
+        if str(level).isdigit() and 0 <= int(level) <= 100:
+            return ("volume", int(level))
+        if level in ("up", "down"):
+            return ("volume-step", 10 if level == "up" else -10)
+        return None
+    if re.fullmatch(r"(?:turn (?:the )?(?:volume|sound) up|louder)", t):
+        return ("volume-step", 10)
+    if re.fullmatch(r"(?:turn (?:the )?(?:volume|sound) down|quieter)", t):
+        return ("volume-step", -10)
+    if t in ("mute", "mute the sound", "mute sound", "unmute", "unmute the sound", "unmute sound"):
+        return ("mute", not t.startswith("un"))
+    found = re.fullmatch(r"close (?:this|that|it)(?: window| app)?", t)
+    if found:
+        return ("close", "this")
+    found = re.fullmatch(r"close (?:the )?(?:window |one |app )?(?:on (?:the |my )?)?(left|right)(?: one| window)?", t)
+    if found:
+        return ("close", found.group(1))
+    found = re.fullmatch(r"(?:open|launch|start) (?:the |my |up )?([a-z0-9][a-z0-9 .+-]{0,30}?)(?: app)?", t)
+    if found and " and " not in found.group(1) and len(found.group(1).split()) <= 3 \
+            and not re.search(r"\b(?:file|files in|folder|newest|latest|last|recent|my|tab|page|website|site"
+                              r"|in|on|with|to|for|at)\b",
+                              found.group(1)):
+        return ("open", found.group(1))
+    found = re.fullmatch(r"close (?:the )?([a-z][a-z0-9 .+-]{0,30}?)(?: app| window)?", t)
+    if found and " and " not in found.group(1) and len(found.group(1).split()) <= 2 \
+            and found.group(1) not in ("everything", "all", "all windows", "everything else", "others"):
+        return ("close", found.group(1))
+    found = re.fullmatch(r"(?:switch to|go to|show(?: me)?|focus(?: on)?) (?:the )?([a-z][a-z0-9 .+-]{0,30}?)(?: app| window)?", t)
+    if found and len(found.group(1).split()) <= 2 and not re.search(
+            r"\b(?:my|file|files|folder|tab|page|website|site|settings for|how|what|me)\b", found.group(1)):
+        return ("focus", found.group(1))
+    found = re.fullmatch(r"(?:bring|put|move) (?:the )?([a-z][a-z0-9 .+-]{0,30}?)(?: app| window)? "
+                         r"(?:here|over here|in front(?: of me)?|to me|closer)", t)
+    if found and len(found.group(1).split()) <= 2:
+        return ("front", found.group(1))
+    media = {"pause": "pause", "pause the music": "pause", "pause music": "pause", "stop the music": "pause",
+             "play": "play", "play music": "play", "play the music": "play", "resume the music": "play",
+             "resume music": "play", "next": "next", "next song": "next", "next track": "next",
+             "skip": "next", "skip this song": "next", "previous song": "previous",
+             "previous track": "previous", "last song": "previous"}
+    if t in media:
+        return ("media", media[t])
+    if re.fullmatch(r"what(?:'s| is) open|what (?:windows|apps) (?:do i have|are|have i got) open"
+                    r"|(?:list|show) (?:my |all )?(?:open )?(?:windows|apps)|which (?:windows|apps) are open", t):
+        return ("windows", None)
+    if quick_maths(t) is not None:
+        return ("maths", quick_maths(t))
+    return None
+
+
+def quick_run(text, about):
+    """Do a plain command; its reply, or None to let Hermes handle it."""
+    plan = quick_plan(text)
+    if plan is None:
+        return None
+    kind, argument = plan
+
+    def agent(*args):
+        done = subprocess.run([ZEN_AGENT, *args], capture_output=True, text=True, timeout=15)
+        return done.returncode, (done.stdout or "").strip(), (done.stderr or "").strip()
+    if kind == "time":
+        return time.strftime("It's %H:%M.").replace(" 0", " ")
+    if kind == "date":
+        return time.strftime("It's %A, %d %B.").replace(" 0", " ")
+    if kind == "maths":
+        return argument
+    if kind == "volume":
+        code, _out, _err = agent("volume", f"level={argument}")
+        return f"Volume {argument}%." if code == 0 else None
+    if kind == "volume-step":
+        code, out, _err = agent("volume")
+        now = re.search(r"([\d.]+)", out or "")
+        if code != 0 or now is None:
+            return None
+        level = max(0, min(100, round(float(now.group(1)) * 100) + argument))
+        code, _out, _err = agent("volume", f"level={level}")
+        return f"Volume {level}%." if code == 0 else None
+    if kind == "mute":
+        code, _out, _err = agent("volume", f"mute={'true' if argument else 'false'}")
+        return ("Muted." if argument else "Sound on.") if code == 0 else None
+    if kind == "open":
+        code, out, _err = agent("launch", f"app={argument}")
+        if code != 0:
+            return None
+        name = re.search(r'window \d+ \S+ "([^"]*)"', out)
+        return f"Opened {name.group(1) if name else argument}." if name else "Opened."
+    if kind in ("focus", "front"):
+        code, out, _err = agent("window", f"action={kind}", f"window={argument}")
+        if code != 0:
+            return None
+        name = re.search(r'window \d+ \S+ "([^"]*)"', out)
+        shown = name.group(1) if name else argument
+        return f"Here's {shown}." if kind == "front" else f"Switched to {shown}."
+    if kind == "windows":
+        code, out, _err = agent("windows")
+        if code != 0:
+            return None
+        names = []
+        for line in out.splitlines():
+            found = re.match(r'window \d+ (\S+) "([^"]*)"[^\[]*(?:\[(.*)\])?', line)
+            if not found or "assistant" in (found.group(3) or "") or "bar" == (found.group(3) or ""):
+                continue
+            flags = found.group(3) or ""
+            if "launcher" in flags or "bot" in flags:
+                continue
+            title = found.group(2).strip() or found.group(1)
+            side = next((f for f in ("far left", "far right", "left", "right", "ahead", "behind")
+                         if f in flags), "")
+            names.append(f"{title}" + (f" ({side})" if side else ""))
+        if not names:
+            return "Nothing is open."
+        return f"{len(names)} open: " + "; ".join(names) + "."
+    if kind == "media":
+        code, out, _err = agent("media", f"command={argument}")
+        if code != 0 or not out or "no player" in out.lower():
+            return None
+        return {"pause": "Paused.", "play": "Playing.", "next": "Next track.",
+                "previous": "Previous track."}[argument]
+    if kind == "close":
+        target = str(about["id"]) if argument == "this" and about else argument
+        code, out, _err = agent("window", "action=close", f"window={target}")
+        if code != 0 or not out.startswith("closed"):
+            return None
+        return "Closed."
+    return None
+
+
+ZEN_AGENT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agent", "zen-agent")
+
+THUMB_WIDTH, THUMB_HEIGHT = 200, 120
+SUGGESTIONS = [
+    "What's on my screen right now?",
+    "Open the file I downloaded last",
+    "Put my windows side by side",
+    "Remind me in 10 minutes to take a break",
+]
+STEP_THUMB_WIDTH, STEP_THUMB_HEIGHT = 128, 80
+VOICE_SETTING = os.path.expanduser("~/.config/zen-desktop/voice")
+
+PANEL_NOTE = ("[Said or typed to you in the user's VR desktop (Atrium), from your panel "
+              "there. You can't see or control their desktop; Atrium and the other agents "
+              "do that. Answer in plain short sentences: it may be read aloud.]\n")
+
+
+def agents_note():
+    """Who else is open and what they're doing, and messages left for this
+    agent since its last request (the agents' shared board)."""
+    try:
+        others = agents.describe_others(SLUG)
+        seen = agents_note.seen
+        notes = agents.messages(since=seen, for_slug=SLUG)
+        agents_note.seen = time.time()
+    except OSError:
+        return ""
+    out = ""
+    if others:
+        out += (f"[Other agents on the desktop now: {others}. Don't act in a window another "
+                "agent is using; if your work overlaps theirs, tell them"
+                + (" (agents action=message)" if AGENT["desktop"] else "") + ".]\n")
+    for m in notes[-6:]:
+        out += f"[Message from {m['from']}: {m['text']}]\n"
+    return out
+
+
+agents_note.seen = time.time()
+
+
+ZEN_NOTE = (
+    "[Said by voice in the Zen VR desktop. Anything the user should see happens on screen "
+    "through the zen MCP tools (directly or through tool_call), never a headless browser; "
+    "system work (files, scripts, installs, settings) can use the terminal, file and code "
+    "tools. The desktop as it is right now is below, so act straight "
+    "away without calling state first. \"This\" or \"that\" window with no About: line means "
+    "the one marked [pointed at] (window: \"this\" picks it); window: \"left\"/\"right\"/\"ahead\" picks "
+    "by where it is around them. A window marked [run by a bot: leave alone] belongs to another program: "
+    "never touch, read or close it; for the web, launch a browser of your own. Arguments (? = optional), no need for tool_describe: "
+    "mcp__zen__launch {app}; mcp__zen__open {target: file, folder or url}; "
+    "mcp__zen__click {ref}; mcp__zen__set_text {ref, text, submit?}; mcp__zen__key {keys}; "
+    "mcp__zen__type {text, window?}; mcp__zen__fill {fields: {label: value}, submit?}; "
+    "mcp__zen__find {query, window?}; mcp__zen__snapshot {window?}; "
+    "mcp__zen__window {action: focus|front|close|place|resize|zoom, window}; "
+    "mcp__zen__arrange {layout: tile|row|stack|free, windows?: [names or ids, left to right]} "
+    "(side by side = one arrange row call; it confirms, no need to look again; only when "
+    "they ask: otherwise leave their layout alone, and a window taken out of the grid stays "
+    "out); mcp__zen__undo {}; mcp__zen__layout {action: save|restore|list, name}; mcp__zen__macro {action: save|run|list, name} (asked to remember how to do something: save with no steps keeps what this and the last request did; asked to do a saved thing: run it); "
+    "mcp__zen__browser {action: go|text|links|tab|new|back, url?}; "
+    "mcp__zen__do {steps: [{'click': 'e4'}, {'set_text': ['e7', 'hi']}, {'key': 'Return'}]} "
+    "(put every step you can already predict in one do: opening an app and typing into it is "
+    "[{'launch': 'calculator'}, {'type': '17*23\\n'}], and what it returns shows the result); "
+    "mcp__zen__ocr {window}; "
+    "mcp__zen__click_text {text, window}; mcp__zen__files {action: search|recent|list|info|open|copy|move|mkdir|trash, "
+    "query?, path?, to?} (finding, opening and moving files: faster than the Files app; "
+    "open with a folder path shows it in the Files app by itself, no launch first); "
+    "mcp__zen__note {action: add|list|show|append|remove, text?, title?, id?} (asked to note, jot or pin "
+    "something to keep in view: a note card in the room; to add to a note use append, never "
+    "set_text on its window, which would replace its lines); "
+    "mcp__zen__overview {} (every window with a few lines of what it shows: when they name a "
+    "window by its content); "
+    "mcp__zen__watch {text?, window?, minutes?, say} (asked to tell them when something "
+    "finishes or appears, or to remind them later: it runs in the background and speaks up). "
+    "Each action reports what changed: if it "
+    "succeeded, don't look again, just reply in a sentence or two saying what you did and how it went. If a "
+    "tool answers CONFIRM FIRST, stop and ask the user a short yes/no question; when they "
+    "say yes, repeat that exact call with confirm: true.]\n"
+)
+
+
+POINTED_RECENT = 15  # seconds; as zen_agent_core's
+
+
+def pointed_window():
+    """The id of the app window the controller's ray is on, or left in the
+    last few seconds (Zen's window list marks it), else None."""
+    try:
+        with open(os.path.join(RUNTIME_DIR, "zen-windows.json")) as file:
+            windows = [w for w in json.load(file) if w.get("kind", "app") == "app"
+                       and not (w.get("app_id") or "").startswith("dev.atrium.A")]
+    except (OSError, ValueError):
+        return None
+    now = next((w for w in windows if w.get("pointed")), None)
+    if now is not None:
+        return now["id"]
+    recent = [w for w in windows if 0 < time.time() - (w.get("pointed_left") or 0) < POINTED_RECENT]
+    return max(recent, key=lambda w: w["pointed_left"])["id"] if recent else None
+
+
+def desktop_now():
+    """The current windows and focused controls, for the start of a request
+    (saves Hermes a round trip to the model). Also marks the request's start,
+    so "remember that" can save just what it did."""
+    try:
+        subprocess.run([ZEN_AGENT, "mark"], capture_output=True, timeout=3)
+        out = subprocess.run([ZEN_AGENT, "state"], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    told = ""
+    try:
+        with open(os.path.join(RUNTIME_DIR, "zen-agent-told.json")) as file:
+            recent = [t for t in json.load(file) if time.time() - t["ts"] < 600]
+        if recent:
+            told = "[You recently told the user (from a watch or reminder): " + "; ".join(
+                f"{time.strftime('%H:%M', time.localtime(t['ts']))} {t['text']}" for t in recent) + "]\n"
+    except (OSError, ValueError, KeyError):
+        pass
+    return told + (f"[Desktop now:\n{out[:3500]}]\n" if out else "")
+
+
+def send_voice(command):
+    """Tells the voice service (zen-voice) what to do: a word or a dict.
+    False if it isn't running."""
+    command = {"cmd": command} if isinstance(command, str) else dict(command)
+    command["agent"] = SLUG  # events come back to this panel; calls are this agent's
+    line = json.dumps(command)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(1)
+            sock.connect(VOICE_SOCKET)
+            sock.sendall((line + "\n").encode())
+        return True
+    except OSError:
+        return False
+
+
+
+def serve_voice_events(window):
+    """Receives zen-voice's events (JSON lines) and hands them to the UI."""
+    try:
+        os.unlink(SOCKET_PATH)
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(SOCKET_PATH)
+    os.chmod(SOCKET_PATH, 0o600)
+    server.listen(2)
+    while True:
+        client, _ = server.accept()
+        with client, client.makefile("r") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                GLib.idle_add(window.on_voice_event, event)
+
+
+class HermesApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.window = None
+        for name in ("listen", "listen-stop", "submit", "show", "hide", "stop", "mini", "full",
+                     "call", "end-call", "new-chat", "quit"):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, n=name: self._action(n))
+            self.add_action(action)
+
+    def _ensure_window(self):
+        if self.window is None:
+            atrium_theme.use_css(CSS.decode())  # Vanta or Chalk, live
+            self.window = HermesWindow(self)
+            threading.Thread(target=serve_voice_events, args=(self.window,),
+                             daemon=True).start()
+
+    def _action(self, name):
+        self._ensure_window()
+        {"listen": self.window.listen,
+         "listen-stop": self.window.listen_stop,
+         "submit": self.window.submit,
+         "show": self.window.summon,
+         "hide": self.window.dismiss,
+         "stop": self.window.stop_task,
+         "mini": lambda: self.window.set_mini(True),
+         "full": lambda: self.window.set_mini(False),
+         "call": self.window.start_call,
+         "end-call": self.window.end_call,
+         "new-chat": self.window.new_conversation,
+         "quit": self._quit}[name]()
+
+    def _quit(self):
+        """Closes this agent (the bar's Agents menu): ends its call and work."""
+        self.window.end_call()
+        self.window.stop_task()
+        try:
+            agents.board_remove(SLUG)
+        except OSError:
+            pass
+        self.release()
+        self.quit()
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()[1:]
+        if "--agent" in args[:-1]:  # which agent: settled at start (AGENT)
+            index = args.index("--agent")
+            args = args[:index] + args[index + 2:]
+        self._ensure_window()
+        if "--hidden" in args:
+            self.hold()
+        elif "--orb" in args:  # how a session starts: the orb, on the top bar
+            self.hold()
+            self.window.set_mini(True)
+            self.window.summon(expand=False)
+        elif "--ask" in args:
+            text = " ".join(args[args.index("--ask") + 1:])
+            self.window.summon(expand=False)  # the orb view answers in a bubble
+            self.window.ask(text)
+        elif "--about" in args:
+            index = args.index("--about")
+            self.window.about_window(args[index + 1] if index + 1 < len(args) else None)
+        elif "--stop" in args:
+            self.window.stop_task()
+        elif "--listen" in args:
+            self.window.listen()
+        else:
+            self.window.summon()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(HermesApp().run(sys.argv))

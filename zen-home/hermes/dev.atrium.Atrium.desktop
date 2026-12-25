@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Atrium
+GenericName=AI assistant
+Comment=Ask Atrium to do things on your desktop
+Exec=/opt/atrium/zen-home/hermes/zen-hermes
+Icon=dev.atrium.Atrium
+Terminal=false
+OnlyShowIn=zen;
+Categories=Utility;
+Keywords=ai;assistant;hermes;voice;
+StartupWMClass=dev.atrium.Atrium

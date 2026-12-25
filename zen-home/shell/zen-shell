@@ -1,0 +1,374 @@
+#!/usr/bin/python3
+"""Atrium's desktop service: what GNOME Shell and its settings daemon do in
+the background, for the spatial desktop.
+
+Keyboard shortcuts (Settings > Keyboard), volume and media keys, the run
+box, the window menu, the password dialog, log out / restart / shut down,
+screenshots and recordings, and removable drives.
+
+    zen-shell            run it (started at login)
+    zen-shell WORD       ask the running one, e.g. "run", "logout", "screenshot-ui"
+
+Words also arrive on the pipe $XDG_RUNTIME_DIR/zen-shell.fifo (Zen's
+"shortcut" hook writes them there).
+"""
+import importlib
+import json
+import os
+import shlex
+import shutil
+import sys
+import traceback
+
+os.environ["GDK_DEBUG"] = ",".join(filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [HERE, *(os.path.join(os.path.dirname(HERE), d) for d in ("look", "session"))]
+
+import common  # noqa: E402
+from bus import forbidden  # noqa: E402
+from common import RUNTIME, Gio, GLib, Gtk, bar, control, open_app, spawn  # noqa: E402
+
+try:  # GLib 2.80 moved it
+    import gi
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+    unix_fd_add = GLibUnix.fd_add_full
+except (ImportError, ValueError, AttributeError):
+    unix_fd_add = GLib.unix_fd_add_full
+
+FIFO = os.path.join(RUNTIME, "zen-shell.fifo")
+APP_ID = "dev.atrium.Shell"
+HOOKS = os.path.expanduser("~/.config/zen-desktop/hooks")
+
+
+class Shell(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.started = False
+        self.words = {}  # of parts/*.py: word -> function
+        self.open_panels = {}
+        self.minimized_by_show_desktop = []
+
+    def do_activate(self):
+        if self.started:
+            return
+        self.started = True
+        self.hold()
+        self._load("atrium_theme", lambda look: look.use_css(common.CSS))
+        self.media_settings = common.settings("org.gnome.settings-daemon.plugins.media-keys")
+        self._load("keys", self._shortcuts)
+        self._listen()
+        end = Gio.SimpleAction.new("end", GLib.VariantType("s"))
+        end.connect("activate", self._asked_to_end)
+        self.add_action(end)
+        self.capture = self._load("capture", lambda capture: capture.Capture(self))
+        self.volume = self._load("volume", lambda volume: volume.Volume(self))
+        self._load("parts", lambda parts: parts.load(self))
+        self.drives = self._load("drives", lambda drives: drives.Drives(self))
+        if not os.environ.get("ZEN_SHELL_NO_POLKIT"):
+            self.polkit = self._load("polkit", lambda polkit: polkit.Agent(self))
+
+    def _shortcuts(self, keys):
+        self.shortcuts = keys.Shortcuts(lambda: control("shortcuts reload"))
+        self.shortcuts.write()
+
+    @staticmethod
+    def _load(module, begin):
+        """Starts a part. One that fails is logged and left out, like those in parts/."""
+        try:
+            return begin(importlib.import_module(module))
+        except Exception:  # noqa: BLE001 - the others still start
+            print(f"zen-shell: left out {module}.py", flush=True)
+            traceback.print_exc()
+            return None
+
+    # --- words from Zen's shortcuts -------------------------------------------
+
+    def _listen(self):
+        try:
+            os.unlink(FIFO)
+        except FileNotFoundError:
+            pass
+        os.mkfifo(FIFO, 0o600)
+        fd = os.open(FIFO, os.O_RDWR | os.O_NONBLOCK)
+        self._pending = b""
+
+        def ready(fd, _condition):
+            try:
+                self._pending += os.read(fd, 4096)
+            except BlockingIOError:
+                return True
+            *lines, self._pending = self._pending.split(b"\n")
+            for line in lines:
+                word = line.decode(errors="replace").strip()
+                if word:
+                    try:
+                        self.do(word)
+                    except Exception as error:  # noqa: BLE001 - one bad word isn't the end
+                        print(f"zen-shell: {word}: {error!r}", flush=True)
+            return True
+        unix_fd_add(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.IN, ready)
+
+    def do(self, word):
+        name, _, argument = word.partition(":")
+        method = self.words.get(name) or getattr(self, "on_" + name.replace("-", "_"), None)
+        if method is None:
+            print(f"zen-shell: nothing called {word!r}", flush=True)
+        elif argument:
+            method(argument)
+        else:
+            method()
+
+    def panel(self, key, make, what=None):
+        """One of each panel: asked for again, the open one closes. `what`: another kind of the
+        same panel takes its place."""
+        old = self.open_panels.pop(key, None)
+        if old is not None:
+            old.close()
+            if getattr(old, "what", None) == what:
+                return
+        panel = make()
+        self.open_panels[key] = panel
+        # ("destroy" only comes once we have let go of it)
+        panel.connect("unmap", lambda *_: self.open_panels.get(key) is panel
+                      and self.open_panels.pop(key))
+        panel.present()
+
+    # --- volume, media ------------------------------------------------------------
+
+    def on_volume_up(self):
+        self.volume.step(self.media_settings.get_int("volume-step"))
+
+    def on_volume_down(self):
+        self.volume.step(-self.media_settings.get_int("volume-step"))
+
+    def on_volume_up_fine(self):
+        self.volume.step(2)
+
+    def on_volume_down_fine(self):
+        self.volume.step(-2)
+
+    def on_mute(self):
+        self.volume.mute()
+
+    def on_mic_mute(self):
+        self.volume.mute_microphone()
+
+    @staticmethod
+    def _player(*command):
+        spawn("playerctl", *command)
+
+    def on_media_play(self):
+        self._player("play-pause")
+
+    def on_media_pause(self):
+        self._player("pause")
+
+    def on_media_stop(self):
+        self._player("stop")
+
+    def on_media_next(self):
+        self._player("next")
+
+    def on_media_previous(self):
+        self._player("previous")
+
+    def on_media_forward(self):
+        self._player("position", "10+")
+
+    def on_media_rewind(self):
+        self._player("position", "10-")
+
+    def on_media_shuffle(self):
+        self._player("shuffle", "Toggle")
+
+    def on_media_repeat(self):
+        spawn("sh", "-c", """case $(playerctl loop) in None) playerctl loop Playlist;;
+            Playlist) playerctl loop Track;; *) playerctl loop None;; esac""")
+
+    def on_media_player(self):
+        self._default("audio/x-vorbis+ogg")
+
+    # --- apps -------------------------------------------------------------------
+
+    def on_terminal(self):
+        if shutil.which("xdg-terminal-exec"):  # the one chosen in Settings
+            spawn("xdg-terminal-exec")
+        else:
+            open_app("kitty")
+
+    @staticmethod
+    def _default(content_type):
+        info = Gio.AppInfo.get_default_for_type(content_type, False)
+        if info:
+            open_app(info.get_id())
+
+    def on_www(self):
+        self._default("x-scheme-handler/http")
+
+    def on_email(self):
+        self._default("x-scheme-handler/mailto")
+
+    def on_files(self):
+        open_app(os.path.expanduser("~"))
+
+    def on_calculator(self):
+        open_app("org.gnome.Calculator")
+
+    def on_settings(self, page=None):
+        spawn("gnome-control-center", *([page] if page else []))
+
+    def on_help(self):
+        open_app("yelp")
+
+    def on_apps(self):
+        spawn(os.path.join(HOOKS, "home-toggle"))
+
+    def on_app(self, number):
+        bar("favorite", number)
+
+    def on_app_new(self, number):
+        bar("favorite-new", number)
+
+    def on_dock(self):
+        import dialogs
+        self.panel("dock", lambda: dialogs.DockNumbers(self))
+
+    def on_custom(self, number):
+        command = self.shortcuts.custom.get(int(number))
+        if command:
+            spawn(*shlex.split(command))
+
+    # --- the bar's menus --------------------------------------------------------
+
+    def on_notifications(self):
+        bar("open", "alerts")
+
+    def on_quick_settings(self):
+        bar("open", "quick")
+
+    def on_notification(self):
+        bar("notification")
+
+    def on_battery(self):
+        bar("open", "power")
+
+    def on_bluetooth(self):
+        bar("open", "devices")
+
+    def on_display(self):
+        bar("open", "display")
+
+    # --- the overview, step by step (Super+Alt+Up and Down) -------------------------
+
+    @staticmethod
+    def _zen():
+        """What Zen says of itself (zen-shell.json)."""
+        try:
+            with open(os.path.join(RUNTIME, "zen-shell.json")) as file:
+                return json.load(file)
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _launcher():
+        return any(w.get("app_id") == "dev.atrium.Home" for w in common.windows())
+
+    def on_overview_up(self):
+        if not self._zen().get("overview"):
+            control("overview on")
+        elif not self._launcher():
+            self.on_apps()
+
+    def on_overview_down(self):
+        if self._launcher():
+            self.on_apps()
+        else:
+            control("overview off")
+
+    # --- windows ------------------------------------------------------------------
+
+    def on_window_menu(self, wid=None):
+        import dialogs
+        window = dialogs.window_by_id(int(wid)) if wid else common.focused_window()
+        if window:
+            self.panel("window-menu", lambda: dialogs.WindowMenu(self, window))
+
+    def on_show_desktop(self):
+        """Puts every window away, or brings them back."""
+        now = self._zen().get("workspace", 1)
+        here = [w for w in common.app_windows() if not w.get("minimized")
+                and (w.get("sticky") or w.get("workspace", 1) == now)]
+        if here:
+            self.minimized_by_show_desktop = [w["id"] for w in here]
+            for w in here:
+                control(f"minimize {w['id']}")
+        else:
+            for wid in self.minimized_by_show_desktop:
+                control(f"minimize {wid} 0")
+            self.minimized_by_show_desktop = []
+
+    def on_run(self):
+        import run
+        if forbidden("command-line"):
+            return
+        self.panel("run", lambda: run.RunDialog(self))
+
+    # --- the session ----------------------------------------------------------------
+
+    def end(self, what, ask=False):
+        """Asks before it logs out, restarts or shuts down; `ask`: which of them, too."""
+        import dialogs
+        if forbidden("log-out"):
+            return
+        run = (lambda *c: print("would run", c, flush=True)) \
+            if os.environ.get("ZEN_SHELL_DRY_RUN") else spawn
+        self.panel("end", lambda: dialogs.EndSession(self, what, run, ask), what)
+
+    def _asked_to_end(self, _action, what):
+        """An app wants it (session/manager.py). A box that is open already stays."""
+        if getattr(self.open_panels.get("end"), "what", None) != what.unpack():
+            self.end(what.unpack())
+
+    def on_logout(self):
+        self.end("logout")
+
+    def on_restart(self):
+        self.end("restart")
+
+    def on_poweroff(self):
+        self.end("poweroff")
+
+    # --- capture, drives ----------------------------------------------------------------
+
+    def on_screenshot_ui(self):
+        self.capture.show()
+
+    def on_screenshot(self):
+        self.capture.view()
+
+    def on_screenshot_window(self):
+        self.capture.window()
+
+    def on_record(self):
+        self.capture.record()
+
+    def on_eject(self):
+        self.drives.eject_all()
+
+
+def main():
+    if len(sys.argv) > 1:
+        try:
+            fd = os.open(FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            print("zen-shell isn't running", file=sys.stderr)
+            return 1
+        os.write(fd, (" ".join(sys.argv[1:]) + "\n").encode())
+        os.close(fd)
+        return 0
+    return Shell().run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

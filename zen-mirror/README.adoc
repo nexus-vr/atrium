@@ -1,0 +1,9 @@
+= Atrium headset app
+
+The Meta Quest app (package `dev.atrium.headset`) that shows the Atrium desktop
+in the headset. It renders what the compositor on the PC sends it over USB,
+and sends back head, controller and hand tracking.
+
+== Build
+
+See link:./doc/BUILD.adoc[BUILD.adoc].

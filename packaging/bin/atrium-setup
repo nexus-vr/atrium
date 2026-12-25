@@ -1,0 +1,73 @@
+#!/bin/bash
+# atrium-setup: everything after installing the package, in one go. Safe to run
+# again: what is done already is skipped.
+A=/opt/atrium
+usage() {
+  cat <<'U'
+atrium-setup            the headset, then the AI parts
+atrium-setup --no-ai    only the headset
+atrium-setup --yes      no questions: leaves out the headset and the keys
+atrium-setup keys       add or change your DeepSeek and OpenAI keys
+U
+}
+say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+ask() { local a; read -r -p "$1 [Y/n] " a; [[ $a != [nN]* ]]; }
+yes= ai=1 only=
+for arg in "$@"; do case "$arg" in
+  --yes) yes=1 ;; --no-ai) ai= ;; keys) only=1 ;;
+  -h|--help|help) usage; exit 0 ;; *) usage; exit 2 ;;
+esac; done
+[ "$(id -u)" != 0 ] || { echo "Run this as yourself, without sudo."; exit 1; }
+[ -t 0 ] || yes=1
+keys() {
+  say "Your keys (each one optional)"
+  echo "The assistant thinks with DeepSeek. Spoken replies in a natural voice and live"
+  echo "calls use OpenAI. Both are paid services: you make a key on their site, and they"
+  echo "bill you. Keys stay on this PC. Press Enter to skip one."
+  "$A/bin/atrium-ai-setup" deepseek
+  "$A/bin/atrium-ai-setup" openai
+}
+if [ -n "$only" ]; then keys; exit; fi
+
+headset=
+if [ -z "$yes" ]; then
+  say "Your Quest"
+  if atrium-headset status 2>/dev/null | grep -q "app: [0-9]"; then
+    echo "Atrium is already on it."; atrium-headset install && headset=1
+  else
+    echo "It needs Developer Mode, once:"
+    echo "  1. Join a developer team: https://developers.meta.com/vr/manage/organizations/create/"
+    echo "  2. In the Meta Horizon phone app: your headset > Headset Settings > Developer Mode > on"
+    echo "  3. Plug the Quest into this PC, put it on, and choose Always allow"
+    while :; do
+      read -r -p "Press Enter when that's done, or type s to skip. " a || break
+      [[ $a == [sS]* ]] && break
+      atrium-headset install && { headset=1; break; }
+    done
+  fi
+fi
+
+if [ -n "$ai" ]; then
+  want=1
+  if [ -z "$yes" ]; then
+    say "The assistant and voice typing"
+    echo "This downloads the assistant (Hermes Agent), voice typing and a reader for text in"
+    echo "pictures. About 5 GB of disk space, in your home folder. You can walk away."
+    ask "Add them?" || want=
+  fi
+  if [ -n "$want" ]; then
+    [ -n "$yes" ] || keys
+    say "Downloading. This takes a while"
+    for part in hermes assistant voice ocr; do
+      "$A/bin/atrium-ai-setup" "$part" || failed="$failed $part"
+    done
+  fi
+fi
+
+say "Checking"
+atrium-check
+say "Done"
+[ -n "$failed" ] && echo "Not finished:$failed. Run atrium-setup again to retry."
+[ -n "$headset$yes" ] || echo "The Quest still needs Atrium's app. Run atrium-setup again when you have it."
+echo "Log out. On the login screen click your name, then the gear, pick Atrium, and log in."
+[ -z "$failed" ]

@@ -1,0 +1,58 @@
+#!/bin/bash
+# atrium-headset: Atrium's app on the Quest.
+APK=${ATRIUM_APK:-/opt/atrium/headset/atrium-headset.apk}
+APP=dev.atrium.headset
+usage() {
+  cat <<'U'
+atrium-headset install   put Atrium's app on the connected Quest (or update it)
+atrium-headset open      open it in the headset
+atrium-headset status    is the headset connected, and is the app on it?
+atrium-headset remove    take the app off the headset
+U
+}
+connected() {
+  case "$(adb get-state 2>&1)" in
+    device) return 0 ;;
+    *unauthorized*) echo "The Quest is plugged in but hasn't allowed this PC yet."
+      echo "Put the headset on and accept \"Allow USB debugging\" (tick \"Always allow\")." ;;
+    *"more than one"*) echo "More than one Android device is connected. Leave only the Quest plugged in." ;;
+    *) echo "No Quest found. Check that Developer Mode is on, that the headset is awake,"
+      echo "and that the cable carries data (some only charge)." ;;
+  esac
+  return 1
+}
+case "$1" in
+  install)
+    connected || exit 1
+    echo "Installing Atrium's headset app..."
+    out=$(adb install -r "$APK" 2>&1)
+    if ! grep -q Success <<<"$out"; then
+      if grep -q INSTALL_FAILED_UPDATE_INCOMPATIBLE <<<"$out"; then
+        echo "The headset has an Atrium app from another source."
+        echo "Take it off first (atrium-headset remove), then install again."
+      else
+        echo "$out"
+      fi
+      exit 1
+    fi
+    adb shell pm grant "$APP" android.permission.RECORD_AUDIO >/dev/null 2>&1
+    echo "Done. In the headset it is under Apps > Unknown Sources > Atrium."
+    ;;
+  open)
+    connected || exit 1
+    adb forward tcp:50051 tcp:50051 >/dev/null
+    adb shell am start -n "$APP/android.app.NativeActivity" >/dev/null && echo "Opened."
+    ;;
+  status)
+    connected || exit 1
+    echo "Connected: $(adb shell getprop ro.product.model | tr -d '\r')"
+    version=$(adb shell dumpsys package "$APP" | sed -n 's/.*versionName=//p' | head -1 | tr -d '\r')
+    echo "Atrium's app: ${version:-not installed (run: atrium-headset install)}"
+    ;;
+  remove)
+    connected || exit 1
+    adb uninstall "$APP"
+    ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac

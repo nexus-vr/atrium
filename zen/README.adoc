@@ -1,0 +1,31 @@
+= Atrium compositor
+
+The spatial Wayland compositor behind Atrium, the agentic spatial desktop for Linux.
+It draws your apps as curved, movable windows in a Meta Quest headset, with
+controllers, hand tracking, a floating bar, the Atrium orb and window tiling.
+
+== Run it
+
+Pick *Atrium* on the login screen. The session starts the compositor, the bar,
+the launcher, the Atrium panel and the voice service, then connects to the
+Atrium app on the Quest over USB.
+
+== Build
+
+See link:./doc/BUILD.adoc[BUILD.adoc].
+
+== Keys
+
+[%autowidth.stretch]
+|===
+|Keys|What they do
+
+|Super + T
+|Organize windows in a grid
+
+|<mod> + <shift> + → / ←
+|Next / previous board
+
+|Alt + Q
+|Quit the compositor (for development)
+|===

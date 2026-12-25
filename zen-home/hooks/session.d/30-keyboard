@@ -1,0 +1,4 @@
+#!/bin/sh
+# The on-screen keyboard: hidden until you press its button on the bar (or
+# click a text box, if switched on in the Control Center, Display).
+exec "${ZEN_HOME_DIR:-/opt/atrium/zen-home}/keyboard/zen-keyboard"

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Zen runs this on Super+. (or Super+;): the emoji picker, or closes it.
+[ -r "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-session.env" ] && \
+  export $(cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-session.env" | xargs)
+exec "${ZEN_HOME_DIR:-/opt/atrium/zen-home}/emoji/zen-emoji" >/dev/null 2>>"$HOME/.local/state/zen/zen-emoji.err"

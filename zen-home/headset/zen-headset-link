@@ -1,0 +1,73 @@
+#!/bin/bash
+# While Atrium runs: opens its app on the Quest when one is plugged in, keeps
+# the cable's port open, and keeps the headset awake. When Atrium ends, the
+# headset sleeps by itself again.
+RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+exec 9>"$RUNTIME/zen-headset-link.lock"
+flock -n 9 || exit 0
+APP=dev.atrium.headset
+LOG="$HOME/.local/state/zen/headset.log"
+log() { echo "$(date +%T) $*" >> "$LOG"; }
+
+finish() {
+  adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable >/dev/null 2>&1
+  adb shell svc power stayon false >/dev/null 2>&1
+}
+trap 'finish; rm -f "$RUNTIME/zen-battery.json"' EXIT
+trap 'exit 0' INT TERM HUP
+
+awake() {
+  adb shell svc power stayon usb >/dev/null 2>&1
+  adb shell am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1
+}
+
+# How full the batteries are, for the bar: $XDG_RUNTIME_DIR/zen-battery.json,
+# {"headset": {"percent": 82, "charging": true}, "left": {"percent": 60}, "right": {"percent": 55}};
+# without a headset it is gone.
+# "level: 82" and "status: 2" (2 charging, 5 full) from Android; the controllers' lines read
+# "Paired device: 1WM..., Type: Left, Firmware: 1.9.0, ImuModel: ..., Battery: 60%, Status: ..."
+batteries() {
+  { adb shell dumpsys battery; adb shell dumpsys OVRRemoteService; } 2>/dev/null | awk '
+    $1 == "level:" { level = $2 + 0 }
+    $1 == "status:" { charging = $2 == 2 || $2 == 5 ? "true" : "false" }
+    /Type: *(Left|Right),/ && match($0, /Battery: *[1-9][0-9]*%/) {
+      percent = substr($0, RSTART + 8, RLENGTH - 9) + 0
+      hands = hands sprintf(", \"%s\": {\"percent\": %d}", /Type: *Left/ ? "left" : "right", percent)
+    }
+    END { if (level) printf "{\"headset\": {\"percent\": %d, \"charging\": %s}%s}\n", level, charging, hands }'
+}
+note_batteries() {
+  batteries > "$RUNTIME/zen-battery.json.tmp"
+  if [ -s "$RUNTIME/zen-battery.json.tmp" ]; then
+    mv "$RUNTIME/zen-battery.json.tmp" "$RUNTIME/zen-battery.json"
+  else
+    rm -f "$RUNTIME/zen-battery.json.tmp" "$RUNTIME/zen-battery.json"
+  fi
+}
+
+there=no; told=no; turn=0
+while pgrep -x -u "$(id -u)" zen-desktop >/dev/null; do
+  if adb get-state >/dev/null 2>&1; then
+    adb forward tcp:50051 tcp:50051 >/dev/null 2>&1
+    if [ "$there" = no ]; then
+      awake
+      adb shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
+      if adb shell pm path "$APP" 2>/dev/null | grep -q package:; then
+        adb shell am start -n "$APP/android.app.NativeActivity" >/dev/null 2>&1
+        log "opened the headset app"
+      elif [ "$told" = no ]; then
+        notify-send "Atrium isn't on this headset yet" "Open a terminal and run: atrium-setup"
+        told=yes
+        log "the headset app isn't installed"
+      fi
+      there=yes
+    fi
+    [ $((turn % 6)) = 0 ] && { awake; note_batteries; }
+  else
+    [ "$there" = yes ] && log "headset unplugged"
+    rm -f "$RUNTIME/zen-battery.json"
+    there=no
+  fi
+  turn=$((turn + 1))
+  sleep 5
+done

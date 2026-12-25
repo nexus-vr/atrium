@@ -1,0 +1,86 @@
+plugins {
+    id 'com.android.application'
+}
+
+def properties = new Properties();
+properties.load(project.rootProject.file('local.properties').newDataInputStream())
+
+ext.getRequiredProperty = { key ->
+  def value = properties.getProperty(key)
+  if (!value) {
+    throw new org.gradle.api.GradleException("Property '${key}' not found")
+  }
+  return value
+}
+
+android {
+    compileSdk 29
+    ndkVersion getRequiredProperty("ndk.version")
+
+    defaultConfig {
+        applicationId "dev.atrium.headset"
+        minSdk 29
+        targetSdk 29
+        versionCode 1
+        versionName "0.1.0"
+
+
+        externalNativeBuild {
+            def ovrOpenXrMobileSdkDir = getRequiredProperty("ovr_openxr_mobile_sdk.dir")
+            def protoc = getRequiredProperty("protoc")
+            def grpcCppPlugin = getRequiredProperty("grpc_cpp_plugin")
+            def grpcSysroot = getRequiredProperty("grpc_sysroot")
+
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+
+            cmake {
+                arguments "-DPROJECT_DIR:STRING=${projectDir}",
+                    "-DOVR_OPENXR_MOBILE_SDK_DIR:STRING=${ovrOpenXrMobileSdkDir}",
+                    "-DZEN_REMOTE_PROTOC_EXECUTABLE:STRING=${protoc}",
+                    "-DZEN_REMOTE_GRPC_CPP_PLUGIN_EXECUTABLE:STRING=${grpcCppPlugin}",
+                    "-DZEN_REMOTE_GRPC_SYSROOT:STRING=${grpcSysroot}",
+                    "-DAPP_NAME:STRING=${rootProject.getName()}"
+            }
+        }
+    }
+
+    signingConfigs {
+        atrium {
+            if (project.hasProperty('atriumKeystore')) {
+                storeFile file(project.property('atriumKeystore'))
+                storePassword System.getenv('ATRIUM_KEY_PASS')
+                keyAlias 'atrium'
+                keyPassword System.getenv('ATRIUM_KEY_PASS')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // Give -PatriumKeystore=FILE (and ATRIUM_KEY_PASS) to sign a release;
+            // without it the APK is unsigned.
+            if (project.hasProperty('atriumKeystore')) {
+                signingConfig signingConfigs.atrium
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+        }
+    }
+
+    lint {
+        warningsAsErrors true
+    }
+}
+
+task cleanCxx(type: Delete) {
+  delete "${projectDir}/.cxx"
+}
+clean.dependsOn cleanCxx;

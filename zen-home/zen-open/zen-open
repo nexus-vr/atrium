@@ -1,0 +1,93 @@
+#!/usr/bin/python3 -I
+"""Open an app, website or file on the user's Zen (VR) desktop.
+
+    zen-open chrome                     an installed app, by name
+    zen-open https://youtube.com        a website, in the default browser
+    zen-open ~/notes.txt                a file, in its default app
+    zen-open chrome https://youtube.com an app, with a website or file
+    zen-open --list                     the installed apps
+
+Works from anywhere, including background services and agents with no
+display: it finds the running Zen session and starts the app inside it, in
+its own scope so it keeps running after this command exits.
+"""
+
+import os
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import apps  # noqa: E402
+
+
+def looks_like_target(text):
+    return "://" in text or text.startswith(("www.", "/", "~", "./")) or os.path.exists(text)
+
+
+def as_uri(text):
+    if "://" in text:
+        return text
+    if text.startswith("www."):
+        return "https://" + text
+    return Gio.File.new_for_path(os.path.expanduser(text)).get_uri()
+
+
+def find_app(name):
+    """The installed app best matching a name such as 'chrome' or 'Files'."""
+    wanted = name.lower().removesuffix(".desktop")
+
+    def score(app):
+        app_id = (app.get_id() or "").lower().removesuffix(".desktop")
+        names = [app.get_name().lower(), (app.get_display_name() or "").lower(), app_id,
+                 os.path.basename((app.get_executable() or "").lower())]
+        if wanted in names:
+            return 3
+        if any(n.startswith(wanted) for n in names) or app_id.endswith("." + wanted):
+            return 2
+        if any(wanted in n for n in names):
+            return 1
+        return 0
+
+    best = max((app for app in Gio.AppInfo.get_all() if apps.shown(app)), key=score, default=None)
+    return best if best is not None and score(best) else None
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if args[0] == "--list":
+        for app in sorted(Gio.AppInfo.get_all(), key=lambda a: a.get_name().lower()):
+            if apps.shown(app):
+                print(f"{app.get_name()}  ({app.get_id()})")
+        return 0
+    if not apps.session():
+        print("zen-open: the Zen desktop isn't running", file=sys.stderr)
+        return 1
+
+    if looks_like_target(args[0]):
+        uris = [as_uri(a) for a in args]
+        app = apps.default_app(uris[0])
+        if app is None:
+            print(f"zen-open: nothing installed opens {uris[0]}", file=sys.stderr)
+            return 1
+    else:
+        app, uris = find_app(args[0]), [as_uri(a) for a in args[1:]]
+        if app is None:
+            print(f"zen-open: no installed app called '{args[0]}' (see zen-open --list)",
+                  file=sys.stderr)
+            return 1
+    apps.start(app, uris)
+    if not uris:  # an app opened on its own (not a file): the launcher's Recent row
+        apps.record(app.get_id())
+    print(f"Opened {app.get_name()}" + (f" with {' '.join(uris)}" if uris else "")
+          + " on the Zen desktop")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

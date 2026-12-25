@@ -1,0 +1,35 @@
+#!/bin/bash
+# atrium-check: is this PC ready for Atrium? Changes nothing.
+PATH="$HOME/.local/bin:$PATH"  # where Hermes is, also just after it was installed
+bad=0
+ok()   { echo "  ok    $*"; }
+warn() { echo "  check $*"; }
+fail() { echo "  FIX   $*"; bad=1; }
+echo "This PC"
+. /etc/os-release
+[ "$ID $VERSION_ID" = "ubuntu 26.04" ] && ok "$PRETTY_NAME" || warn "$PRETTY_NAME: Atrium 0.1 was made for Ubuntu 26.04"
+if compgen -G '/dev/dri/renderD*' >/dev/null; then
+  cards=$(lspci 2>/dev/null | grep -E 'VGA|3D' | sed 's/.*: //')
+  ok "graphics: ${cards:-found}"
+  if grep -qi nvidia <<<"$cards"; then
+    if [ -r /proc/driver/nvidia/version ]; then ok "NVIDIA driver $(sed -n '1s/.*  \([0-9.]*\)  .*/\1/p' /proc/driver/nvidia/version)"
+    else fail "NVIDIA card without NVIDIA's driver. Install it from Software & Updates > Additional Drivers"; fi
+    [ "$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null)" = N ] && fail "nvidia-drm.modeset is off; Wayland sessions need it"
+  fi
+else
+  fail "no graphics driver found (/dev/dri)"
+fi
+[ -f /usr/share/wayland-sessions/atrium.desktop ] && ok "Atrium is on the login screen" || fail "the login entry is missing; reinstall the package"
+echo "The headset"
+if command -v adb >/dev/null; then
+  said=$(atrium-headset status 2>&1) && while read -r line; do ok "$line"; done <<<"$said" || while read -r line; do warn "$line"; done <<<"$said"
+else
+  fail "adb is missing: sudo apt install adb"
+fi
+echo "Optional AI"
+D="$HOME/.local/share/atrium"
+[ -x "$D/voice/bin/python" ] && ok "voice typing" || echo "  -     voice typing: not set up (atrium-setup)"
+[ -x "$D/ocr/bin/python" ] && ok "reading text in pictures" || echo "  -     reading text in pictures: not set up"
+if command -v hermes >/dev/null && [ -d "$HOME/.hermes/profiles/atrium" ]; then ok "the assistant"; else echo "  -     the assistant: not set up"; fi
+[ -s "$HOME/.config/zen-desktop/openai-key" ] && ok "OpenAI key (spoken replies and calls)" || echo "  -     OpenAI key: none (spoken replies use the offline voice; no live calls)"
+exit $bad

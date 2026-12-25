@@ -1,0 +1,360 @@
+#!/usr/bin/python3
+"""zen-remote: Atrium's side of Settings > System > Remote Desktop > Desktop Sharing.
+
+GNOME's own server (gnome-remote-desktop) lets someone with your password in and asks the window
+manager, Mutter, for the picture, a pointer and a keyboard; here Atrium answers. The other
+computer shows one window at a time, the one with the keyboard, as large as it fits: Super brings
+the apps, Alt+Tab the next window. shell/parts/remote.py runs this while sharing is switched on.
+
+Whoever comes sees nothing and does nothing until you let them in, each time; or you let their
+computer in for good, then you are told that it is there. The bar shows a sign as long as somebody
+is connected; pressing it throws them out and shuts the door, and so does saying no. Nobody gets in
+while the screen is locked, and locking it ends it. Boxes that ask for something, such as a
+password or this, stay in the headset.
+"""
+import ipaddress
+import itertools
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+
+os.environ["GDK_DEBUG"] = ",".join(filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [HERE] + [os.path.join(os.path.dirname(HERE), d)
+                         for d in ("shell", "look", "session")]
+import gi  # noqa: E402
+
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import GLibUnix  # noqa: E402
+
+import atrium_theme  # noqa: E402
+import common  # noqa: E402
+from common import Gio, GLib, Gtk, Panel, control, notify  # noqa: E402
+from eis import FromThem  # noqa: E402
+from keyboard import Keyboard  # noqa: E402
+from one_window import LOCKED, SIZE, focused, may_show, spot  # noqa: E402
+from service import Interface  # noqa: E402
+
+SERVER = "/usr/libexec/gnome-remote-desktop-daemon"
+MUTTER = "/org/gnome/Mutter/"
+ICON = "preferences-desktop-remote-desktop-symbolic"
+# the computers that you let in for good; gone when you switch remote desktop off
+FRIENDS = os.path.join(GLib.get_user_config_dir(), "zen-desktop", "remote-computers")
+settings = Gio.Settings.new("org.gnome.desktop.remote-desktop.rdp")
+app = Gtk.Application(application_id="dev.atrium.Share",  # (Zen knows its boxes by that)
+                      flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+
+def callers(pid):
+    """The addresses of the computers that a process talks to."""
+    def address(text):
+        """As /proc has it: four bytes at a time, the last one first."""
+        parts = bytes.fromhex(text)
+        found = ipaddress.ip_address(b"".join(parts[i:i + 4][::-1]
+                                              for i in range(0, len(parts), 4)))
+        return str(getattr(found, "ipv4_mapped", None) or found)
+    sockets, found = set(), set()
+    for file in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            sockets.add(os.readlink(f"/proc/{pid}/fd/{file}"))
+        except OSError:
+            pass  # closed by now
+    for kind in ("tcp", "tcp6"):
+        with open(f"/proc/net/{kind}") as lines:
+            for line in list(lines)[1:]:
+                words = line.split()
+                if words[3] == "01" and f"socket:[{words[9]}]" in sockets:  # 1: connected
+                    found.add(address(words[2].split(":")[0]))
+    return found
+
+
+def friends():
+    try:
+        with open(FRIENDS) as file:
+            return set(file.read().split())
+    except OSError:
+        return set()
+
+
+def be_friends(who, yes):
+    now = friends() | who if yes else friends() - who
+    with open(FRIENDS, "w") as file:
+        file.writelines(f"{one}\n" for one in sorted(now))
+
+
+class Knock(Panel):
+    """Somebody is at the door. answer(yes, for good)"""
+
+    def __init__(self, name, answer):
+        super().__init__(app, "Remote desktop", cancel=lambda: answer(False))
+        self.label("Do you want to share your desktop?", "panel-title")
+        do = "see" if settings.get_boolean("view-only") else "see and use"
+        self.label(f"Somebody at {name} signed in with your remote desktop password and wants to "
+                   f"{do} your windows. They can hear what this PC plays, too. The bar shows a sign "
+                   "while they do; press it to stop.")
+        always = Gtk.CheckButton(label="From now on, let this computer in without asking")
+        always.add_css_class("panel-text")
+        self.box.append(always)
+
+        def yes():
+            self.on_cancel = None
+            self.close()
+            answer(True, always.get_active())
+        self.buttons(("Refuse", "", self.close), ("Accept", "panel-primary", yes))
+
+
+class Visit:
+    """Somebody is connected: when you have let them in, the picture and what they do, until
+    either side ends it."""
+    numbers = itertools.count(1)
+
+    def __init__(self, bus, sender, pid):
+        self.bus, self.number, self.parts = bus, f"u{next(self.numbers)}", []
+        self.cast = self.desk = self.window = self.knock = self.node = None
+        self.at, self.pressed, self.steps, self.waiting = (0, 0), set(), 0, []
+        self.let_in = self.ended = False
+        self.keyboard = Keyboard()
+        self.watch = Gio.bus_watch_name_on_connection(
+            bus, sender, Gio.BusNameWatcherFlags.NONE, None, lambda *_: self.end())
+        self.who = callers(pid)
+        self.name = " or ".join(sorted(self.who)) or "another computer"
+        if self.who and self.who <= friends():
+            self.let_in = True
+            notify(f"{self.name} is connected to your desktop",
+                   "You let this computer in without asking. Press the sign on the bar to stop.",
+                   ICON, [("ask", "Ask next time")],
+                   lambda action: action == "ask" and be_friends(self.who, False))
+        else:
+            self.knock = Knock(self.name, self.answered)
+            self.knock.present()
+            GLib.timeout_add_seconds(60, lambda: self.knock and self.end())  # nobody there
+
+    def answered(self, yes, always=False):
+        self.knock = None
+        if not yes:
+            self.shut()
+            return
+        if always:
+            be_friends(self.who, True)
+        self.let_in = True
+        if self.desk:
+            self.desk.listen()
+        self.show()
+
+    def input(self):
+        self.desk = FromThem(self.keyboard.keymap, SIZE, self.number, self.did)
+        if self.let_in:  # until then GNOME's server waits; it would send the sound of this PC
+            self.desk.listen()
+        return self.desk.other_end
+
+    def did(self, what, *how):
+        """What they do goes to the window they see."""
+        if what == "gone":
+            GLib.idle_add(self.end)
+            return
+        window = focused()
+        # not (yet) allowed to, or a box that stays in the headset has the keyboard
+        hidden = not self.let_in or settings.get_boolean("view-only") or (
+            window and not may_show(window))
+        lets_go = what in ("key", "button") and not how[1]
+        if hidden and not lets_go:
+            return
+        if what == "key":
+            self.keyboard.press(*how)
+            return
+        if lets_go and how[0] not in self.pressed:
+            return
+        if window and not hidden:
+            self.window = window
+        if what == "at":
+            self.at = how
+        if not self.window:
+            return
+        place = "%d %.1f %.1f" % (self.window["id"], *spot(self.window, *self.at))
+        if what == "at":
+            control(f"remote {place}")
+        elif what == "button":
+            (self.pressed.add if how[1] else self.pressed.discard)(how[0])
+            control(f"remote {place} %d %d" % how)
+        else:
+            self.steps += how[0]
+            if int(self.steps):
+                control(f"scroll {place} {int(self.steps)}")
+                self.steps -= int(self.steps)
+
+    def show(self, *there):
+        """there(node) when you have let them in and the picture is in PipeWire. (In a thread: it
+        takes a moment.)"""
+        self.waiting += there
+        if not self.let_in or self.cast or not self.waiting:
+            self.tell()
+            return
+        self.cast = subprocess.Popen(
+            [os.path.join(HERE, "zen-cast"), "share", "focused", self.name.capitalize()],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def run():
+            line = self.cast.stdout.readline()
+            if line:
+                self.node = json.loads(line)["node"]
+                GLib.idle_add(self.tell)
+            if self.cast.wait():  # not by us: you pressed the sign (or it broke)
+                GLib.idle_add(self.shut)
+        threading.Thread(target=run, daemon=True).start()
+
+    def tell(self):
+        while self.node and self.waiting:
+            self.waiting.pop()(self.node)
+
+    def shut(self):
+        """You pressed the sign, or said no. Their program would be back at once, so nobody gets
+        in until you say so (shell/parts/remote.py)."""
+        self.end()
+        app.quit()
+
+    def end(self):
+        if self.ended:
+            return
+        self.ended = True
+        Gio.bus_unwatch_name(self.watch)
+        if self.knock:
+            self.knock.on_cancel = None
+            self.knock.close()
+            self.knock = None
+        if self.cast:
+            self.cast.stdin.close()  # that ends it
+        if self.desk:
+            self.desk.close()
+        for button in list(self.pressed):  # nothing stays pressed
+            self.did("button", button, False)
+        self.keyboard.close()
+        for part in self.parts:
+            if "Closed" in part.SIGNALS:
+                part.emit("Closed")
+            part.remove()
+
+
+class RemoteDesktop(Interface):
+    NAME = "org.gnome.Mutter.RemoteDesktop"
+    METHODS = {"CreateSession": ("", "o")}
+    PROPERTIES = {"SupportedDeviceTypes": ("u", 1 | 2), "Version": ("i", 1)}  # keyboard, pointer
+    visit = None
+
+    def CreateSession(self, call):
+        pid = self.bus.call_sync(
+            "org.freedesktop.DBus", "/", "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+            GLib.Variant("(s)", (call.sender,)), None, Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+        if os.readlink(f"/proc/{pid}/exe") != SERVER:
+            raise PermissionError("Only for GNOME's remote desktop; apps ask the desktop portal")
+        if os.path.exists(LOCKED):
+            raise PermissionError("The screen is locked")
+        if self.visit:
+            self.visit.end()
+        self.visit = Visit(self.bus, call.sender, pid)
+        session = Session(self.visit, "RemoteDesktop/Session/")
+        call.reply(session.path)
+
+
+class Part(Interface):
+    def __init__(self, visit, path):
+        self.visit = visit
+        super().__init__(visit.bus, MUTTER + path + visit.number)
+        visit.parts.append(self)
+
+
+class Session(Part):
+    NAME = "org.gnome.Mutter.RemoteDesktop.Session"
+    METHODS = {"Start": ("", ""), "Stop": ("", ""), "ConnectToEIS": ("a{sv}", "h"),
+               "EnableClipboard": ("a{sv}", ""), "DisableClipboard": ("", ""),
+               "SetSelection": ("a{sv}", "")}
+    PROPERTIES = {"SessionId": ("s", lambda self: self.visit.number),
+                  "CapsLockState": ("b", False), "NumLockState": ("b", False)}
+    SIGNALS = {"Closed": ""}
+
+    def Start(self):
+        pass
+
+    def Stop(self):
+        GLib.idle_add(self.visit.end)  # after the answer
+
+    def ConnectToEIS(self, _options, call):
+        files = Gio.UnixFDList.new_from_array([self.visit.input()])
+        call.reply(0, files=files)
+
+    # (what is copied stays on each side)
+    EnableClipboard = SetSelection = lambda self, _options: None
+    DisableClipboard = lambda self: None  # noqa: E731
+
+
+class ScreenCast(Interface):
+    NAME = "org.gnome.Mutter.ScreenCast"
+    METHODS = {"CreateSession": ("a{sv}", "o")}
+    PROPERTIES = {"Version": ("i", 4)}
+
+    def __init__(self, bus, path, remote):
+        super().__init__(bus, path)
+        self.remote = remote
+
+    def CreateSession(self, options):
+        visit = self.remote.visit
+        if not visit or visit.ended or options.get("remote-desktop-session-id") != visit.number:
+            raise PermissionError("Only with a remote desktop; apps ask the desktop portal")
+        return (Cast(visit, "ScreenCast/Session/").path,)
+
+
+class Cast(Part):
+    NAME = "org.gnome.Mutter.ScreenCast.Session"
+    METHODS = {"Start": ("", ""), "Stop": ("", ""), "RecordMonitor": ("sa{sv}", "o"),
+               "RecordVirtual": ("a{sv}", "o")}
+    SIGNALS = {"Closed": ""}
+    Start, Stop = Session.Start, Session.Stop
+
+    def RecordMonitor(self, _connector, _options):
+        return (Stream(self.visit, "ScreenCast/Stream/").path,)
+
+    def RecordVirtual(self, options):
+        return self.RecordMonitor("", options)
+
+
+class Stream(Part):
+    NAME = "org.gnome.Mutter.ScreenCast.Stream"
+    METHODS = {"Start": ("", ""), "Stop": ("", "")}
+    PROPERTIES = {"Parameters": ("a{sv}", lambda self: {
+        "position": GLib.Variant("(ii)", (0, 0)), "size": GLib.Variant("(ii)", SIZE),
+        "mapping-id": GLib.Variant("s", self.visit.number)})}
+    SIGNALS = {"PipeWireStreamAdded": "u"}
+    Stop = Session.Stop
+
+    def Start(self):
+        self.visit.show(lambda node: self.emit("PipeWireStreamAdded", node))
+
+
+def main(_app):
+    global remote, locked
+    app.hold()
+    atrium_theme.use_css(common.CSS)
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    remote = RemoteDesktop(bus, MUTTER + "RemoteDesktop")
+    ScreenCast(bus, MUTTER + "ScreenCast", remote)
+    locked = Gio.File.new_for_path(LOCKED).monitor_file(Gio.FileMonitorFlags.NONE, None)
+    locked.connect("changed", lambda *_: remote.visit and os.path.exists(LOCKED)
+                   and remote.visit.end())
+    for name in ("RemoteDesktop", "ScreenCast"):
+        Gio.bus_own_name_on_connection(bus, "org.gnome.Mutter." + name, Gio.BusNameOwnerFlags.NONE,
+                                       None, lambda *_: app.quit())
+
+
+def over(_app):
+    if remote.visit:
+        remote.visit.end()
+        remote.bus.flush_sync()
+
+
+if __name__ == "__main__":
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit)
+    app.connect("activate", main)
+    app.connect("shutdown", over)
+    app.run()

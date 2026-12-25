@@ -1,0 +1,225 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="zwin">
+  <copyright>
+    MIT License
+
+    Copyright (c) 2022 Akihiro Kiuchi &amp; Taishi Eguchi
+
+    Permission is hereby granted, free of charge, to any person
+    obtaining a copy of this software and associated documentation files
+    (the "Software"), to deal in the Software without restriction,
+    including without limitation the rights to use, copy, modify, merge,
+    publish, distribute, sublicense, and/or sell copies of the Software,
+    and to permit persons to whom the Software is furnished to do so,
+    subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+    BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+    ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+    CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+  </copyright>
+
+  <interface name="zwn_compositor" version="1">
+    <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_compositor.adoc"/>
+
+    <enum name="error">
+      <entry name="wl_array_size" value="0"/>
+    </enum>
+
+    <request name="create_virtual_object">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_compositor.adoc#create_virtual_object"/>
+      <arg name="id" type="new_id" interface="zwn_virtual_object"/>
+    </request>
+
+    <request name="create_region">
+      <arg name="id" type="new_id" interface="zwn_region"/>
+    </request>
+  </interface>
+
+  <interface name="zwn_shm" version="1">
+    <enum name="error">
+      <description summary="zwn_shm error values">
+        These errors can be emitted in response to shared memory related requests.
+      </description>
+      <entry name="invalid_size" value="0" summary="invalid size during pool or buffer creation"/>
+      <entry name="invalid_fd" value="1" summary="mapping the file descriptor failed"/>
+    </enum>
+
+    <request name="create_pool">
+      <arg name="id" type="new_id" interface="zwn_shm_pool"/>
+      <arg name="fd" type="fd"/>
+      <arg name="size" type="array" summary="off_t"/>
+    </request>
+  </interface>
+
+  <interface name="zwn_shm_pool" version="1">
+    <request name="destroy" type="destructor">
+    </request>
+
+    <request name="create_buffer">
+      <arg name="id" type="new_id" interface="zwn_buffer"/>
+      <arg name="offset" type="array" summary="off_t"/>
+      <arg name="size" type="array" summary="off_t"/>
+    </request>
+
+    <request name="resize">
+      <arg name="size" type="int"/>
+    </request>
+  </interface>
+
+  <interface name="zwn_buffer" version="1">
+    <request name="destroy" type="destructor">
+    </request>
+
+    <event name="release">
+    </event>
+  </interface>
+
+  <interface name="zwn_virtual_object" version="1">
+    <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_virtual_object.adoc"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_virtual_object.adoc#destroy"/>
+    </request>
+
+    <request name="commit">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_virtual_object.adoc#commit"/>
+    </request>
+
+    <request name="frame">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_virtual_object.adoc#frame"/>
+      <arg name="callback" type="new_id" interface="wl_callback"/>
+    </request>
+  </interface>
+
+  <interface name="zwn_region" version="1">
+    <request name="destroy" type="destructor">
+    </request>
+
+    <!-- FIXME: hierarchical node -->
+    <request name="add_cuboid">
+      <arg name="half_size" type="array" summary="vec3"/>
+      <arg name="center" type="array" summary="vec3"/>
+      <arg name="quaternion" type="array" summary="vec4"/>
+    </request>
+
+    <request name="add_sphere">
+      <arg name="center" type="array" summary="vec3"/>
+      <arg name="radius" type="array" summary="float"/>
+    </request>
+  </interface>
+
+  <interface name="zwn_seat" version="1">
+    <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_seat.adoc"/>
+
+    <enum name="capability" bitfield="true">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_seat.adoc#capability"/>
+      <entry name="ray_origin" value="1"/>
+      <entry name="ray_direction" value="2"/>
+    </enum>
+
+    <enum name="error">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_seat.adoc#error"/>
+      <entry name="missing_capability" value="0"/>
+    </enum>
+
+    <event name="capabilities">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_seat.adoc#capabilities"/>
+      <arg name="capabilities" type="uint" enum="capability"/>
+    </event>
+
+    <request name="get_ray">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_seat.adoc#get_ray"/>
+      <arg name="id" type="new_id" interface="zwn_ray"/>
+    </request>
+
+    <request name="release" type="destructor">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_seat.adoc#release"/>
+    </request>
+  </interface>
+
+  <interface name="zwn_ray" version="1">
+    <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_ray.adoc"/>
+
+    <event name="enter">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_ray.adoc#enter"/>
+      <arg name="serial" type="uint"/>
+      <arg name="virtual_object" type="object" interface="zwn_virtual_object"/>
+      <arg name="origin" type="array" summary="vec3"/>
+      <arg name="direction" type="array" summary="vec3"/>
+    </event>
+
+    <event name="leave">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_ray.adoc#leave"/>
+      <arg name="serial" type="uint"/>
+      <arg name="virtual_object" type="object" interface="zwn_virtual_object"/>
+    </event>
+
+    <event name="motion">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_ray.adoc#motion"/>
+      <arg name="time" type="uint"/>
+      <arg name="origin" type="array" summary="vec3"/>
+      <arg name="direction" type="array" summary="vec3"/>
+    </event>
+
+    <enum name="button_state">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_ray.adoc#button_state"/>
+      <entry name="released" value="0"/>
+      <entry name="pressed" value="1"/>
+    </enum>
+
+    <event name="button">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_ray.adoc#button"/>
+      <arg name="serial" type="uint"/>
+      <arg name="time" type="uint"/>
+      <arg name="button" type="uint"/>
+      <arg name="state" type="uint" enum="button_state"/>
+    </event>
+
+    <enum name="axis">
+      <entry name="vertical_scroll" value="0" summary="vertical axis"/>
+      <entry name="horizontal_scroll" value="1" summary="horizontal axis"/>
+    </enum>
+
+    <event name="axis">
+      <arg name="time" type="uint" summary="timestamp with millisecond granularity"/>
+      <arg name="axis" type="uint" enum="axis" summary="axis type"/>
+      <arg name="value" type="fixed" summary="length of vector in surface-local coordinate space"/>
+    </event>
+
+    <enum name="axis_source">
+      <entry name="wheel" value="0" summary="a physical wheel rotation" />
+      <entry name="finger" value="1" summary="finger on a touch surface" />
+      <entry name="continuous" value="2" summary="continuous coordinate space"/>
+      <entry name="wheel_tilt" value="3" summary="a physical wheel tilt"/>
+    </enum>
+
+    <event name="axis_source">
+      <arg name="axis_source" type="uint" enum="axis_source" summary="source of the axis event"/>
+    </event>
+
+    <event name="axis_stop">
+      <arg name="time" type="uint" summary="timestamp with millisecond granularity"/>
+      <arg name="axis" type="uint" enum="axis" summary="the axis stopped with this event"/>
+    </event>
+
+    <event name="axis_discrete">
+      <arg name="axis" type="uint" enum="axis" summary="axis type"/>
+      <arg name="discrete" type="int" summary="number of steps"/>
+    </event>
+
+    <event name="frame">
+    </event>
+
+    <request name="release" type="destructor">
+      <description summary="http://github.com/zwin-project/zwin/blob/main/docs/protocol/zwin/zwn_ray.adoc#release"/>
+    </request>
+  </interface>
+</protocol>

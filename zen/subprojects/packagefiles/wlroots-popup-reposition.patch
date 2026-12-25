@@ -1,0 +1,178 @@
+xdg_popup.reposition (xdg_wm_base 3), as wlroots 0.16 has it: an open menu can
+change its place and size. Without it GTK takes the menu down and puts it up
+again, which can be seen.
+
+--- a/include/types/wlr_xdg_shell.h
++++ b/include/types/wlr_xdg_shell.h
+@@ -30,6 +30,8 @@
+ 	struct wlr_xdg_surface *parent,
+ 	struct wlr_xdg_positioner_resource *positioner, int32_t id);
+ void handle_xdg_surface_popup_committed(struct wlr_xdg_surface *surface);
++void send_xdg_popup_configure(struct wlr_xdg_surface *surface,
++	struct wlr_xdg_surface_configure *configure);
+ struct wlr_xdg_popup_grab *get_xdg_shell_popup_grab_from_seat(
+ 	struct wlr_xdg_shell *shell, struct wlr_seat *seat);
+ 
+--- a/include/wlr/types/wlr_xdg_shell.h
++++ b/include/wlr/types/wlr_xdg_shell.h
+@@ -79,6 +79,16 @@
+ 	struct wlr_xdg_positioner positioner;
+ 
+ 	struct wl_list grab_link; // wlr_xdg_popup_grab::popups
++
++	// Where the client has asked to have it (xdg_popup.reposition). It is
++	// there once the client has committed what that configure asks for.
++	struct {
++		bool scheduled, sent;
++		uint32_t token;
++		uint32_t configure_serial;
++		struct wlr_box geometry;
++		struct wlr_xdg_positioner positioner;
++	} next;
+ };
+ 
+ // each seat gets a popup grab
+--- a/types/xdg_shell/wlr_xdg_popup.c
++++ b/types/xdg_shell/wlr_xdg_popup.c
+@@ -210,6 +210,29 @@
+ 		wlr_xdg_surface_schedule_configure(surface);
+ 		surface->popup->committed = true;
+ 	}
++
++	struct wlr_xdg_popup *popup = surface->popup;
++	if (popup->next.sent && (int32_t)(surface->current.configure_serial -
++			popup->next.configure_serial) >= 0) {
++		popup->geometry = popup->next.geometry;
++		popup->positioner = popup->next.positioner;
++		popup->next.sent = false;
++	}
++}
++
++void send_xdg_popup_configure(struct wlr_xdg_surface *surface,
++		struct wlr_xdg_surface_configure *configure) {
++	struct wlr_xdg_popup *popup = surface->popup;
++	struct wlr_box *geometry = &popup->geometry;
++	if (popup->next.scheduled) {
++		popup->next.scheduled = false;
++		popup->next.sent = true;
++		popup->next.configure_serial = configure->serial;
++		geometry = &popup->next.geometry;
++		xdg_popup_send_repositioned(popup->resource, popup->next.token);
++	}
++	xdg_popup_send_configure(popup->resource, geometry->x, geometry->y,
++		geometry->width, geometry->height);
+ }
+ 
+ static const struct xdg_popup_interface xdg_popup_implementation;
+@@ -277,9 +300,38 @@
+ 	wl_resource_destroy(resource);
+ }
+ 
++static void xdg_popup_handle_reposition(struct wl_client *client,
++		struct wl_resource *resource, struct wl_resource *positioner_resource,
++		uint32_t token) {
++	struct wlr_xdg_surface *surface =
++		wlr_xdg_surface_from_popup_resource(resource);
++	struct wlr_xdg_positioner_resource *positioner =
++		get_xdg_positioner_from_resource(positioner_resource);
++	if (!surface) {
++		return;
++	}
++
++	if (positioner->attrs.size.width == 0 ||
++			positioner->attrs.anchor_rect.width == 0) {
++		wl_resource_post_error(surface->client->resource,
++			XDG_WM_BASE_ERROR_INVALID_POSITIONER,
++			"positioner object is not complete");
++		return;
++	}
++
++	struct wlr_xdg_popup *popup = surface->popup;
++	popup->next.scheduled = true;
++	popup->next.sent = false;
++	popup->next.token = token;
++	popup->next.positioner = positioner->attrs;
++	popup->next.geometry = wlr_xdg_positioner_get_geometry(&positioner->attrs);
++	wlr_xdg_surface_schedule_configure(surface);
++}
++
+ static const struct xdg_popup_interface xdg_popup_implementation = {
+ 	.destroy = xdg_popup_handle_destroy,
+ 	.grab = xdg_popup_handle_grab,
++	.reposition = xdg_popup_handle_reposition,
+ };
+ 
+ static void xdg_popup_handle_resource_destroy(struct wl_resource *resource) {
+--- a/types/xdg_shell/wlr_xdg_positioner.c
++++ b/types/xdg_shell/wlr_xdg_positioner.c
+@@ -94,6 +94,22 @@
+ 	positioner->attrs.offset.y = y;
+ }
+ 
++static void xdg_positioner_handle_set_reactive(struct wl_client *client,
++		struct wl_resource *resource) {
++	// This space is intentionally left blank: popups only move when asked to
++}
++
++static void xdg_positioner_handle_set_parent_size(struct wl_client *client,
++		struct wl_resource *resource, int32_t width, int32_t height) {
++	// This space is intentionally left blank
++}
++
++static void xdg_positioner_handle_set_parent_configure(
++		struct wl_client *client, struct wl_resource *resource,
++		uint32_t serial) {
++	// This space is intentionally left blank
++}
++
+ static void xdg_positioner_handle_destroy(struct wl_client *client,
+ 		struct wl_resource *resource) {
+ 	wl_resource_destroy(resource);
+@@ -109,6 +125,9 @@
+ 	.set_constraint_adjustment =
+ 		xdg_positioner_handle_set_constraint_adjustment,
+ 	.set_offset = xdg_positioner_handle_set_offset,
++	.set_reactive = xdg_positioner_handle_set_reactive,
++	.set_parent_size = xdg_positioner_handle_set_parent_size,
++	.set_parent_configure = xdg_positioner_handle_set_parent_configure,
+ };
+ 
+ static void xdg_positioner_handle_resource_destroy(
+--- a/types/xdg_shell/wlr_xdg_shell.c
++++ b/types/xdg_shell/wlr_xdg_shell.c
+@@ -3,7 +3,7 @@
+ #include "types/wlr_xdg_shell.h"
+ #include "util/signal.h"
+ 
+-#define WM_BASE_VERSION 2
++#define WM_BASE_VERSION 3
+ 
+ static const struct xdg_wm_base_interface xdg_shell_impl;
+ 
+--- a/types/xdg_shell/wlr_xdg_surface.c
++++ b/types/xdg_shell/wlr_xdg_surface.c
+@@ -167,11 +167,7 @@
+ 		send_xdg_toplevel_configure(surface, configure);
+ 		break;
+ 	case WLR_XDG_SURFACE_ROLE_POPUP:
+-		xdg_popup_send_configure(surface->popup->resource,
+-			surface->popup->geometry.x,
+-			surface->popup->geometry.y,
+-			surface->popup->geometry.width,
+-			surface->popup->geometry.height);
++		send_xdg_popup_configure(surface, configure);
+ 		break;
+ 	}
+ 
+--- a/types/xdg_shell/wlr_xdg_surface.c
++++ b/types/xdg_shell/wlr_xdg_surface.c
+@@ -287,7 +287,8 @@ static void xdg_surface_handle_surface_commit(struct wl_listener *listener,
+ 	struct wlr_xdg_surface *surface =
+ 		wl_container_of(listener, surface, surface_commit);
+ 
+-	if (wlr_surface_has_buffer(surface->surface) && !surface->configured) {
++	if (surface->role != WLR_XDG_SURFACE_ROLE_NONE &&
++			wlr_surface_has_buffer(surface->surface) && !surface->configured) {
+ 		wl_resource_post_error(surface->resource,
+ 			XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,
+ 			"xdg_surface has never been configured");

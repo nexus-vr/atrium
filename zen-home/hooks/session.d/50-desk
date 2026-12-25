@@ -1,0 +1,4 @@
+#!/bin/sh
+# The desktop, on the wall behind your windows: your wallpaper and the files on it.
+# Hidden until switched on (the Control Center, Display).
+exec "$(dirname "$(readlink -f "$0")")/../../desk/zen-desk"

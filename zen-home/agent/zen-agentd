@@ -1,0 +1,130 @@
+#!/usr/bin/python3
+"""zen-agentd: serves the Zen agent API on $XDG_RUNTIME_DIR/zen-agent.sock.
+
+Protocol: one JSON object per line, {"method": "click", "params": {...}};
+the answer is one line, {"ok": true, "result": "..."} or {"ok": false,
+"error": "..."}. Positional arguments may be given as params["_args"].
+Started by Zen's session-start hook; clients start it if it isn't running.
+"""
+
+import inspect
+import json
+import os
+import socket
+import socketserver
+import sys
+import threading
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import zen_agent_core as core  # noqa: E402
+
+SOCKET = os.path.join(core.RUNTIME_DIR, "zen-agent.sock")
+LOG = os.path.expanduser("~/.local/state/zen/zen-agent.log")
+
+
+def describe(agent):
+    out = []
+    for name, fn in sorted(agent.methods.items()):
+        sig = inspect.signature(fn)
+        params = []
+        for p in sig.parameters.values():
+            if p.name.startswith("_"):
+                continue  # internal (callers inside the agent only)
+            params.append({"name": p.name,
+                           "required": p.default is inspect.Parameter.empty,
+                           "default": None if p.default is inspect.Parameter.empty
+                           else p.default})
+        out.append({"name": name, "doc": inspect.getdoc(fn) or "", "params": params})
+    return out
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        agent = self.server.agent
+        for raw in self.rfile:
+            started = time.time()
+            try:
+                request = json.loads(raw)
+                method = request.get("method", "")
+                params = dict(request.get("params") or {})
+                if method == "_describe":
+                    reply = {"ok": True, "result": describe(agent)}
+                else:
+                    positional = params.pop("_args", None)
+                    if positional:
+                        handler = agent.methods.get(method)
+                        if handler is None:
+                            raise core.AgentError(f"unknown method {method!r}; try 'help'")
+                        params = {**core.to_params(handler, list(positional)), **params}
+                    # one call at a time: the accessibility library isn't
+                    # thread-safe; connections (MCP servers keep theirs open)
+                    # each get a thread
+                    if method in core.LOCKLESS:
+                        # waits without blocking other calls
+                        reply = {"ok": True, "result": agent.methods[method](**params)}
+                    else:
+                        with self.server.lock:
+                            agent.by = request.get("by")  # shown with what it does
+                            reply = {"ok": True, "result": agent.call(method, params)}
+            except core.AgentError as error:
+                reply = {"ok": False, "error": str(error)}
+            except TypeError as error:
+                reply = {"ok": False, "error": f"bad arguments: {error}"}
+            except Exception as error:  # noqa: BLE001
+                traceback.print_exc()
+                reply = {"ok": False, "error": f"{type(error).__name__}: {error}"}
+            reply["ms"] = int((time.time() - started) * 1000)
+            log(request if isinstance(request, dict) else raw, reply)
+            self.wfile.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
+            self.wfile.flush()
+
+
+def log(request, reply):
+    try:
+        with open(LOG, "a") as file:
+            method = request.get("method") if isinstance(request, dict) else "?"
+            file.write(f"{time.strftime('%H:%M:%S')} {method} "
+                       f"{json.dumps(request.get('params', {}))[:200] if isinstance(request, dict) else ''}"
+                       f" -> {'ok' if reply['ok'] else 'ERROR ' + reply['error'][:200]} "
+                       f"({reply['ms']} ms)\n")
+    except OSError:
+        pass
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    if sys.argv[1:] == ["--describe"]:  # for tools.json, after changing a method
+        print(json.dumps(describe(core.Agent()), indent=1))
+        return 0
+    # one daemon: if the socket answers, another is running
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.connect(SOCKET)
+        print("zen-agentd is already running", file=sys.stderr)
+        return 0
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    try:
+        os.unlink(SOCKET)
+    except FileNotFoundError:
+        pass
+    os.umask(0o077)
+    server = Server(SOCKET, Handler)
+    server.agent = core.Agent()
+    server.lock = threading.Lock()
+    server.agent.lock = server.lock  # background watches take turns with calls
+    threading.Thread(target=server.agent.warm_ocr, daemon=True).start()
+    print(f"zen-agentd listening on {SOCKET}", file=sys.stderr, flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

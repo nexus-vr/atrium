@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- shadcn/ui default, neutral base, dark -->
+<style-scheme id="shadcn-dark" name="shadcn dark" version="1.0" kind="dark">
+  <author>ZEN spatial desktop</author>
+  <description>Black background, neutral greys, white text.</description>
+
+  <color name="bg" value="#0a0a0a"/>
+  <color name="fg" value="#fafafa"/>
+  <color name="muted" value="#737373"/>
+  <color name="subtle" value="#a3a3a3"/>
+  <color name="line" value="#171717"/>
+  <color name="border" value="#262626"/>
+  <color name="sel" value="#404040"/>
+  <color name="red" value="#f87171"/>
+  <color name="green" value="#4ade80"/>
+  <color name="blue" value="#60a5fa"/>
+  <color name="yellow" value="#facc15"/>
+  <color name="violet" value="#c084fc"/>
+
+  <style name="text" foreground="fg" background="bg"/>
+  <style name="selection" foreground="fg" background="sel"/>
+  <style name="selection-unfocused" foreground="fg" background="border"/>
+  <style name="cursor" foreground="fg"/>
+  <style name="current-line" background="line"/>
+  <style name="current-line-number" foreground="fg" background="line"/>
+  <style name="line-numbers" foreground="muted" background="bg"/>
+  <style name="right-margin" foreground="border" background="bg"/>
+  <style name="bracket-match" foreground="fg" background="sel" bold="true"/>
+  <style name="search-match" foreground="bg" background="yellow"/>
+  <style name="draw-spaces" foreground="border"/>
+
+  <style name="def:comment" foreground="muted" italic="true"/>
+  <style name="def:string" foreground="green"/>
+  <style name="def:keyword" foreground="violet"/>
+  <style name="def:type" foreground="blue"/>
+  <style name="def:function" foreground="blue"/>
+  <style name="def:number" foreground="yellow"/>
+  <style name="def:constant" foreground="yellow"/>
+  <style name="def:identifier" foreground="fg"/>
+  <style name="def:preprocessor" foreground="subtle"/>
+  <style name="def:error" foreground="red" underline="error"/>
+  <style name="def:note" foreground="bg" background="yellow"/>
+
+  <style name="def:heading" foreground="fg" bold="true"/>
+  <style name="markdown:header" foreground="fg" bold="true"/>
+  <style name="def:emphasis" italic="true"/>
+  <style name="def:strong-emphasis" bold="true"/>
+  <style name="def:link-text" foreground="blue"/>
+  <style name="def:list-marker" foreground="muted"/>
+</style-scheme>

@@ -1,0 +1,8 @@
+#!/bin/sh
+# The session service: apps may save their work before you log out, and keep the PC awake; what
+# happens when you are away; GNOME's small helpers. If it breaks it comes back; it ends with Zen.
+for wait in 1 2 5 15 60; do
+  "${ZEN_HOME_DIR:-/opt/atrium/zen-home}/session/atrium-session" && exit
+  export ZEN_SESSION_AGAIN=1  # (what it has started for you still runs)
+  sleep $wait
+done

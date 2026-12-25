@@ -1,0 +1,384 @@
+#!/usr/bin/python3
+"""See and use what's on the Zen desktop, as text (for Hermes and scripts).
+
+    zen-look                 the open windows, then the focused window's
+                             buttons, fields and text, each with a number
+    zen-look APP             the same for another open app (name, any case)
+    zen-act click "name"|#N  press a button, link, menu item... by its name, or
+                             #N for item [N] of the last zen-look
+    zen-act type "name"|#N TEXT
+                             put TEXT into a text field
+    zen-act focus "name"|#N  move the keyboard focus there
+    zen-act key KEY          press a key in the focused window (Return, Tab...)
+
+Numbers come from the last zen-look, so look again after the window changes.
+It reads apps through the Linux accessibility interface (what screen readers
+use): it sees labels and text, not pictures.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+import warnings
+
+import gi
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi  # noqa: E402
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+WINDOWS_FILE = os.path.join(RUNTIME_DIR, "zen-windows.json")
+CACHE = os.path.join(RUNTIME_DIR, "zen-look.json")
+ZEN_TYPE = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "zen-type", "zen-type")
+ASSISTANT_APP_ID = "dev.atrium.Atrium"
+HIDDEN_APPS = {"zen-bar", "xdg-desktop-portal-gtk", "zen-home", "zen-hermes"}
+
+MAX_NODES = 4000
+MAX_LINES = 160
+
+ACTIONABLE = {
+    "push button", "toggle button", "check box", "radio button", "menu item",
+    "check menu item", "radio menu item", "link", "combo box", "page tab",
+    "list item", "table cell", "tree item", "spin button", "slider", "switch",
+    "button", "menu", "icon",
+}
+EDITABLE = {"entry", "text", "password text", "search box", "editbar", "terminal"}
+TEXTUAL = {"label", "static", "heading", "paragraph", "caption", "status bar",
+           "notification", "alert", "document text", "section", "text"}
+
+
+def role_of(node):
+    try:
+        return node.get_role_name() or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def name_of(node):
+    try:
+        name = (node.get_name() or "").strip()
+        if not name:
+            name = (node.get_description() or "").strip()
+        return " ".join(name.split())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def states_of(node):
+    try:
+        return node.get_state_set()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def has(states, state):
+    return states is not None and states.contains(state)
+
+
+def text_of(node, limit=300):
+    try:
+        text = node.get_text_iface()
+        if text is None:
+            return ""
+        count = text.get_character_count()
+        return " ".join(text.get_text(0, min(count, limit)).split())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def apps():
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app is not None and name_of(app) not in HIDDEN_APPS:
+            yield i, app
+
+
+def windows_of(app):
+    for j in range(app.get_child_count()):
+        window = app.get_child_at_index(j)
+        if window is not None:
+            yield j, window
+
+
+def squash(text):
+    return "".join(c for c in (text or "").lower() if c.isalnum())
+
+
+def same_process(app, zen_window):
+    pid = zen_window.get("pid") or 0
+    try:
+        return bool(pid) and app.get_process_id() == pid
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def app_for(every, zen_window):
+    """The accessibility app showing `zen_window`: by process, else by name."""
+    for i, app in every:
+        if same_process(app, zen_window):
+            return i, app
+    for i, app in every:
+        if matches_app(app, zen_window):
+            return i, app
+    return None
+
+
+def matches_app(app, zen_window):
+    """Whether the accessibility app `app` is named like the Zen window."""
+    if same_process(app, zen_window):
+        return True
+    app_id = zen_window.get("app_id") or ""
+    name = squash(name_of(app))
+    last = squash(app_id.split(".")[-1])
+    return bool(name) and (squash(app_id) == name or (len(last) > 3 and last in name))
+
+
+def current_window():
+    """The window the user is working in: the focused one, or, while the
+    Hermes panel has focus, the one they used last before it."""
+    windows = [w for w in open_windows() if not (w.get("app_id") or "").startswith(("dev.atrium.Atrium", "dev.atrium.Agent."))]
+    if not windows:
+        return None
+    focused = next((w for w in windows if w.get("focused")), None)
+    if focused is not None:
+        return focused
+    latest = max(windows, key=lambda w: w.get("focused_at", 0))
+    return latest if latest.get("focused_at", 0) > 0 else None
+
+
+def find_window(wanted=None):
+    """(app index, window index, app, window): the window Zen has focused,
+    or the first window of the open app called `wanted`."""
+    every = [(i, app) for i, app in apps()]
+    if wanted:
+        # first the windows open in Zen (an app may also run hidden copies,
+        # like a headless browser), then any app with that name
+        for zen_window in open_windows():
+            if wanted.lower() not in (zen_window.get("app_id") or "").lower():
+                continue
+            found = app_for(every, zen_window)
+            if found:
+                for j, window in windows_of(found[1]):
+                    return found[0], j, found[1], window
+        for i, app in every:
+            for j, window in windows_of(app):
+                names = (name_of(app).lower(), name_of(window).lower())
+                if any(wanted.lower() in n for n in names):
+                    return i, j, app, window
+        return None
+    focused = current_window()
+    if focused is not None:
+        found = app_for(every, focused)
+        if found:
+            for j, window in windows_of(found[1]):
+                return found[0], j, found[1], window
+        return "unreadable", focused
+    return None
+
+
+def walk(window):
+    """Visible elements worth listing, in screen-reading order, with the path
+    of child indices that leads to each from the window."""
+    found = []
+    seen = 0
+    stack = [(window, [])]
+    while stack and seen < MAX_NODES:
+        node, path = stack.pop()
+        seen += 1
+        states = states_of(node)
+        if path and states is not None and not has(states, Atspi.StateType.SHOWING):
+            continue
+        role, name = role_of(node), name_of(node)
+        editable = role in EDITABLE and has(states, Atspi.StateType.EDITABLE)
+        if editable:
+            found.append(("field", role, name, text_of(node, 200), path,
+                          has(states, Atspi.StateType.FOCUSED)))
+        elif role in ACTIONABLE and name:
+            found.append(("control", role, name, "", path,
+                          has(states, Atspi.StateType.FOCUSED)))
+        elif role in TEXTUAL:
+            words = name or text_of(node)
+            if words:
+                found.append(("text", role, words, "", path, False))
+        try:
+            count = node.get_child_count()
+        except Exception:  # noqa: BLE001
+            count = 0
+        for k in reversed(range(min(count, 400))):
+            child = node.get_child_at_index(k)
+            if child is not None:
+                stack.append((child, path + [k]))
+    return found
+
+
+def open_windows():
+    try:
+        with open(WINDOWS_FILE) as file:
+            windows = json.load(file)
+    except (OSError, ValueError):
+        return []
+    return [w for w in windows if w.get("app_id") not in ("dev.atrium.Bar", "dev.atrium.Home")]
+
+
+def look(wanted=None):
+    windows = open_windows()
+    current = current_window()
+    shown = [w for w in windows if not (w.get("app_id") or "").startswith(("dev.atrium.Atrium", "dev.atrium.Agent."))]
+    if shown:
+        print("Open windows: " + ", ".join(
+            w["app_id"] + (" (in use)" if current and w["id"] == current["id"] else "")
+            for w in shown))
+    found = find_window(wanted)
+    if found and found[0] == "unreadable":
+        print(f"\nThe focused window ({found[1].get('app_id')}) can't be read "
+              "(it doesn't use the accessibility interface; terminals and games "
+              "usually don't). Readable apps: " + ", ".join(name_of(a) for _i, a in apps()))
+        return 1
+    if found is None:
+        print(f"No window found{' for ' + wanted if wanted else ''}. "
+              "Apps that can be read: " + ", ".join(name_of(a) for _i, a in apps()))
+        return 1
+    i, j, app, window = found
+    print(f'\n{name_of(app)}: "{name_of(window)}"')
+
+    items = walk(window)
+    numbered = []
+    lines = 0
+    last_text = None
+    for kind, role, name, value, path, focused in items:
+        if lines >= MAX_LINES:
+            print(f"... ({len(items) - lines} more; look at a specific app or scroll)")
+            break
+        if kind == "text":
+            if name == last_text:
+                continue  # a label repeating the control just listed
+            last_text = name
+            print(f"     {name[:160]}")
+        else:
+            numbered.append({"app": i, "window": j, "path": path, "role": role,
+                             "name": name})
+            last_text = name
+            n = len(numbered)
+            mark = " (focused)" if focused else ""
+            if kind == "field":
+                shown = f' = "{value[:120]}"' if value else " (empty)"
+                print(f'[{n}] {role} "{name}"{shown}{mark}')
+            else:
+                print(f'[{n}] {role} "{name[:120]}"{mark}')
+        lines += 1
+
+    with open(CACHE, "w") as file:
+        json.dump(numbered, file)
+    return 0
+
+
+def resolve(target):
+    """The element a number or a name from the last zen-look points at."""
+    try:
+        with open(CACHE) as file:
+            numbered = json.load(file)
+    except (OSError, ValueError):
+        numbered = []
+    entry = None
+    wanted = target.lower()
+    exact = [e for e in numbered if e["name"].lower() == wanted]
+    if target.startswith("#") and target[1:].isdigit():
+        n = int(target[1:])
+        if 1 <= n <= len(numbered):
+            entry = numbered[n - 1]
+    elif exact:
+        entry = exact[0]
+    elif target.isdigit() and 1 <= int(target) <= len(numbered):
+        entry = numbered[int(target) - 1]
+    else:
+        partial = [e for e in numbered if wanted in e["name"].lower()]
+        entry = (partial or [None])[0]
+    if entry is None:
+        return None, f"nothing called {target!r} in the last zen-look (run zen-look again)"
+
+    desktop = Atspi.get_desktop(0)
+    node = desktop.get_child_at_index(entry["app"])
+    node = node.get_child_at_index(entry["window"]) if node else None
+    for k in entry["path"]:
+        if node is None:
+            break
+        node = node.get_child_at_index(k)
+    if node is None or name_of(node) != entry["name"]:
+        return None, "the window changed since the last zen-look; run zen-look again"
+    return node, None
+
+
+def act(args):
+    if not args:
+        print(__doc__.strip())
+        return 2
+    verb = args[0]
+    if verb == "key":
+        if len(args) < 2:
+            print("zen-act key KEY", file=sys.stderr)
+            return 2
+        return subprocess.run([ZEN_TYPE, "--key", args[1]]).returncode
+    if len(args) < 2:
+        print(f"zen-act {verb} N|name", file=sys.stderr)
+        return 2
+    node, error = resolve(args[1])
+    if node is None:
+        print(f"zen-act: {error}", file=sys.stderr)
+        return 1
+
+    if verb == "click":
+        action = node.get_action_iface()
+        if action is not None and action.get_n_actions() > 0:
+            names = [action.get_action_name(k) for k in range(action.get_n_actions())]
+            index = next((k for k, n in enumerate(names)
+                          if n in ("click", "press", "activate", "jump", "toggle")), 0)
+            action.do_action(index)
+            print(f'Clicked {role_of(node)} "{name_of(node)}"')
+            return 0
+        component = node.get_component_iface()
+        if component is not None and component.grab_focus():
+            subprocess.run([ZEN_TYPE, "--key", "Return"])
+            print(f'Focused and pressed Enter on "{name_of(node)}"')
+            return 0
+        print(f'zen-act: "{name_of(node)}" can\'t be clicked', file=sys.stderr)
+        return 1
+
+    if verb in ("type", "focus"):
+        component = node.get_component_iface()
+        if component is not None:
+            component.grab_focus()
+        if verb == "focus":
+            print(f'Focused "{name_of(node)}"')
+            return 0
+        text = " ".join(args[2:])
+        editable = node.get_editable_text_iface()
+        if editable is not None and editable.set_text_contents(text):
+            print(f'Typed into "{name_of(node)}"')
+            return 0
+        result = subprocess.run([ZEN_TYPE, text])
+        if result.returncode == 0:
+            print(f'Typed into "{name_of(node)}"')
+        return result.returncode
+
+    print(f"zen-act: unknown action {verb!r}", file=sys.stderr)
+    return 2
+
+
+def main():
+    Atspi.init()
+    command = os.path.basename(sys.argv[0])
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if command == "zen-act":
+        return act(args)
+    return look(" ".join(args) if args else None)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

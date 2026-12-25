@@ -1,0 +1,52 @@
+#!/usr/bin/python3
+"""Atrium's session service: what GNOME's session manager, GNOME Shell and its settings daemon do
+without a window of their own.
+
+    manager.py      who is in the session, what they hold up, how it ends
+    screensaver.py  the lock, for apps that ask for it, and before the PC goes to sleep
+    idle.py         how long you have been away: the room dims, the PC sleeps
+    wellbeing.py    breaks, and the time of the day at the screen
+    helpers.py      GNOME's own small helpers, which run as they are
+    autostart.py    other programs that start with the session
+
+hooks/session.d/20-session starts it at login. A part that fails is logged and left out. It ends
+with Zen, or when another one takes its place."""
+import importlib
+import os
+import socket
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import bus  # noqa: E402
+from gi.repository import GLib  # noqa: E402
+
+PARTS = "manager", "screensaver", "idle", "wellbeing", "helpers", "autostart"
+
+
+def zen_ends(then):
+    """then() when Zen has ended: a connection to it, over which nothing is said, breaks."""
+    zen = socket.socket(socket.AF_UNIX)
+    try:
+        zen.connect(os.path.join(bus.RUNTIME, os.environ.get("WAYLAND_DISPLAY", "wayland-0")))
+    except OSError:
+        return None
+    GLib.io_add_watch(zen, GLib.PRIORITY_DEFAULT, GLib.IOCondition.HUP, lambda *_: then())
+    return zen
+
+
+def main():
+    loop = GLib.MainLoop()
+    for name in PARTS:
+        try:
+            importlib.import_module(name).start(loop.quit)
+        except Exception:  # noqa: BLE001 - the others still start
+            print(f"atrium-session: left out {name}.py", flush=True)
+            traceback.print_exc()
+    zen = zen_ends(loop.quit)  # noqa: F841 - it holds the connection
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

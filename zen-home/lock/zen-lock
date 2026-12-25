@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Atrium's lock screen panel.
+
+Starting it locks the screen (Zen conceals every window and turns shortcuts
+off; see zns/lock.h); this panel floats in front of you with the time and a
+password field. The right password unlocks: Zen brings everything back and
+the panel quits. Unlocked some other way (loginctl unlock-session, the FIFO),
+it quits too. Nothing else opens it: if the panel dies, Zen stays locked and
+starts the next one, which leaves out everything but the password (extras.py).
+
+  zen-lock            lock now
+"""
+
+import datetime
+import fcntl
+import os
+import pwd
+import signal
+import sys
+import threading
+import time
+import traceback
+
+# Without the desktop portal: it may hang, and it tells GTK's apps to quit when the session ends,
+# which would leave a locked screen without its panel until the PC is off.
+os.environ["GDK_DEBUG"] = ",".join(filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pam_check  # noqa: E402
+
+APP_ID = "dev.atrium.Lock"
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+CONTROL_FIFO = os.path.join(RUNTIME, "zen-control")
+LOCKED_FILE = os.path.join(RUNTIME, "zen-locked")
+BRAND = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "..", "brand", "open-ring")
+THEME_FILE = os.path.expanduser("~/.config/zen-desktop/theme")
+RUN_FILE = os.path.join(RUNTIME, "zen-lock.run")  # held by the panel that runs
+# ZEN_LOCK_PREVIEW=1: just the panel (no locking, stays until closed)
+PREVIEW = os.environ.get("ZEN_LOCK_PREVIEW") == "1"
+# ZEN_LOCK_MISSING=1: Zen is locked and has no panel (hooks/lock-screen)
+MISSING = os.environ.get("ZEN_LOCK_MISSING") == "1"
+
+# (rem: "Large text" makes it larger)
+CSS = b"""
+window.lock { background: transparent; }
+.lock-card {
+  background-color: @window_bg_color;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 32px;
+  padding: 34px 40px 30px 40px;
+}
+.lock-time {
+  font-size: 5.18rem; font-weight: 300; letter-spacing: -2px;
+  font-feature-settings: "tnum";
+}
+.lock-date { font-size: 1.09rem; color: alpha(@window_fg_color, 0.6); }
+.lock-avatar {
+  min-width: 60px; min-height: 60px; border-radius: 30px;
+  background-color: alpha(@window_fg_color, 0.09);
+  border: 1px solid @borders;
+  font-size: 1.64rem; font-weight: 600;
+}
+.lock-name { font-size: 1.09rem; font-weight: 600; }
+.lock-entry { min-height: 42px; border-radius: 9999px; padding: 0 18px; font-size: 1.02rem; }
+.lock-unlock { min-height: 42px; border-radius: 9999px; font-weight: 600; }
+.lock-status { font-size: 0.89rem; color: alpha(@window_fg_color, 0.6); }
+.lock-status.error { color: @destructive_color; }
+.lock-hint { font-size: 0.82rem; color: alpha(@window_fg_color, 0.6); }
+.lock-keys { margin-top: 14px; }
+.lock-key {
+  min-width: 30px; min-height: 38px; padding: 0 4px; border-radius: 11px;
+  font-size: 1.02rem; font-weight: 500;
+  background-color: alpha(@window_fg_color, 0.07);
+  border: 1px solid transparent;
+}
+.lock-key:hover { background-color: alpha(@window_fg_color, 0.14); }
+.lock-key.wide { min-width: 52px; font-size: 0.89rem; }
+.lock-key.on { background-color: var(--sky); color: var(--on-pastel); }
+.lock-notes { margin-top: 18px; }
+.lock-note {
+  padding: 10px 14px; border-radius: 14px;
+  background-color: alpha(@window_fg_color, 0.06);
+  border: 1px solid alpha(@window_fg_color, 0.06);
+}
+.lock-note-app { font-size: 0.89rem; font-weight: 600; }
+.lock-note-count { font-size: 0.82rem; color: alpha(@window_fg_color, 0.55); }
+.lock-tool, .lock-kbd-toggle {
+  min-width: 40px; min-height: 40px; border-radius: 9999px; padding: 0;
+}
+.lock-tools { margin-top: 12px; }
+.lock-end { min-height: 40px; border-radius: 9999px; padding: 0 14px; }
+.lock-warning { font-size: 0.89rem; margin-top: 10px; color: @warning_color; }
+"""
+
+
+def send_control(command):
+    try:
+        fd = os.open(CONTROL_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fd, (command + "\n").encode())
+    finally:
+        os.close(fd)
+    return True
+
+
+def display_name():
+    entry = pwd.getpwuid(os.getuid())
+    name = entry.pw_gecos.split(",")[0].strip()
+    return name or entry.pw_name
+
+
+def light_theme():
+    try:
+        with open(THEME_FILE) as f:
+            return f.read().strip() in ("light", "chalk")
+    except OSError:
+        return False
+
+
+def set_locked_hint(locked, done=lambda: None):
+    """Tell logind (what `loginctl` and other tools see); then done()."""
+    global system  # it has to stay: logind asks who called
+    try:
+        system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        system.call(
+            "org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+            "org.freedesktop.login1.Session", "SetLockedHint",
+            GLib.Variant("(b)", (locked,)), None, Gio.DBusCallFlags.NONE,
+            2000, None, lambda *_: done())
+    except GLib.Error:
+        done()
+
+
+def only_one():
+    """(the file that shows that a panel runs, whether the last one died); no
+    file if another one runs. A panel that leaves empties it."""
+    try:
+        file = open(RUN_FILE, "a+")
+        while True:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not MISSING or time.time() - os.path.getmtime(RUN_FILE) < 5:
+                    return None, False
+            file.seek(0)  # Zen has waited 5 s for its window: it hangs
+            os.kill(int(file.read()), signal.SIGKILL)
+            time.sleep(0.1)
+        file.seek(0)
+        died = bool(file.read())
+        file.truncate(0)
+        file.write(str(os.getpid()))
+        file.flush()
+        return file, died
+    except (OSError, ValueError):
+        return True, True  # rather two of them than none
+
+
+class LockWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, plain):
+        super().__init__(application=app, title="Locked")
+        self.add_css_class("lock")
+        self.set_decorated(False)
+        self.set_default_size(440, 560)
+        self.set_resizable(False)
+        self.checking = False
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.add_css_class("lock-card")
+        card.set_valign(Gtk.Align.FILL)
+
+        mark = "atrium-mark-black.svg" if light_theme() else "atrium-mark.svg"
+        path = os.path.join(BRAND, mark)
+        if os.path.exists(path):
+            logo = Gtk.Image.new_from_file(path)
+            logo.set_pixel_size(30)
+            logo.set_margin_bottom(8)
+            card.append(logo)
+
+        self.time = Gtk.Label()
+        self.time.add_css_class("lock-time")
+        card.append(self.time)
+        self.date = Gtk.Label()
+        self.date.add_css_class("lock-date")
+        card.append(self.date)
+
+        self.clock = "%H:%M"
+        self.news = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.news.add_css_class("lock-notes")
+        card.append(self.news)
+
+        spacer = Gtk.Box(vexpand=True)
+        card.append(spacer)
+
+        name = display_name()
+        avatar = Gtk.Label(label=name[:1].upper())
+        avatar.add_css_class("lock-avatar")
+        avatar.set_halign(Gtk.Align.CENTER)
+        avatar.set_margin_top(18)
+        card.append(avatar)
+        who = Gtk.Label(label=name)
+        who.add_css_class("lock-name")
+        who.set_margin_top(10)
+        who.set_margin_bottom(18)
+        card.append(who)
+
+        row = Gtk.Box(spacing=8)
+        self.beside = Gtk.Box(spacing=8)
+        row.append(self.beside)
+        self.entry = Gtk.PasswordEntry(show_peek_icon=True, hexpand=True, width_chars=8)
+        self.entry.set_property("placeholder-text", "Password")
+        self.entry.add_css_class("lock-entry")
+        self.entry.connect("activate", self.on_unlock)
+        row.append(self.entry)
+        self.button = Gtk.Button(label="Unlock")
+        self.button.add_css_class("suggested-action")
+        self.button.add_css_class("lock-unlock")
+        self.button.connect("clicked", self.on_unlock)
+        row.append(self.button)
+        card.append(row)
+
+        # a keyboard on the panel, to click with the controller (in VR the
+        # real one is out of sight, and a password is no thing to dictate)
+        self.keys_revealer = Gtk.Revealer(
+            transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.keys_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.keys_box.add_css_class("lock-keys")
+        self.keys_revealer.set_child(self.keys_box)
+        self.shift = False
+        self.symbols = False
+        self.build_keys()
+        card.append(self.keys_revealer)
+        kbd = Gtk.Button(icon_name="input-keyboard-symbolic",
+                         tooltip_text="On-screen keyboard")
+        kbd.add_css_class("lock-kbd-toggle")
+        kbd.set_focus_on_click(False)
+        kbd.connect("clicked", self.on_toggle_keys)
+        row.prepend(kbd)
+
+        self.messages = Gtk.Stack(margin_top=12)
+        card.append(self.messages)
+        self.status = Gtk.Label(label="Locked", wrap=True)
+        self.status.add_css_class("lock-status")
+        self.messages.add_child(self.status)
+        self.below = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.append(self.below)
+
+        hint = Gtk.Label(label="Atrium")
+        hint.add_css_class("lock-hint")
+        hint.set_margin_top(14)
+        card.append(hint)
+
+        # Zen's shortcuts rest while it is locked: Super+L is no "l" in a password
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", lambda _keys, _key, _code, state:
+                     bool(state & Gdk.ModifierType.SUPER_MASK))
+        self.add_controller(keys)
+
+        self.set_child(card)
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+        if not plain:
+            try:
+                import extras
+                self.extras = extras.Extras(self)
+            except Exception:  # noqa: BLE001 - it opens without them
+                traceback.print_exc()
+
+    LETTERS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
+    SYMBOLS = ["1234567890", "!@#$%^&*()", "-_=+[]{};:", "'\",.<>/?\\|"]
+
+    def build_keys(self):
+        child = self.keys_box.get_first_child()
+        while child is not None:
+            self.keys_box.remove(child)
+            child = self.keys_box.get_first_child()
+        rows = self.SYMBOLS if self.symbols else self.LETTERS
+        for i, chars in enumerate(rows):
+            line = Gtk.Box(spacing=5, halign=Gtk.Align.CENTER)
+            if i == 3 and not self.symbols:
+                line.append(self.key("⇧", self.on_shift, wide=True, on=self.shift))
+            for ch in chars:
+                label = ch.upper() if self.shift and not self.symbols else ch
+                line.append(self.key(label, self.on_char))
+            if i == 3:
+                line.append(self.key("⌫", self.on_backspace, wide=True))
+            self.keys_box.append(line)
+        last = Gtk.Box(spacing=5, halign=Gtk.Align.CENTER)
+        last.append(self.key("abc" if self.symbols else "#+=", self.on_symbols, wide=True))
+        if self.symbols:
+            for ch in "~`":
+                last.append(self.key(ch, self.on_char))
+        space = self.key("space", self.on_space, wide=True)
+        space.set_size_request(170, -1)
+        last.append(space)
+        last.append(self.key("Unlock", self.on_unlock, wide=True))
+        self.keys_box.append(last)
+
+    def key(self, label, handler, wide=False, on=False):
+        button = Gtk.Button(label=label)
+        button.add_css_class("lock-key")
+        if wide:
+            button.add_css_class("wide")
+        if on:
+            button.add_css_class("on")
+        button.set_focusable(False)
+        button.set_focus_on_click(False)
+        button.connect("clicked", handler)
+        return button
+
+    def insert(self, text):
+        if self.checking:
+            return
+        position = self.entry.get_position()
+        position = self.entry.insert_text(text, position)
+        self.entry.set_position(position)
+
+    def on_char(self, button):
+        self.insert(button.get_label())
+        if self.shift:
+            self.shift = False
+            self.build_keys()
+
+    def on_space(self, _button):
+        self.insert(" ")
+
+    def on_backspace(self, _button):
+        if self.checking:
+            return
+        position = self.entry.get_position()
+        if position > 0:
+            self.entry.delete_text(position - 1, position)
+
+    def on_shift(self, _button):
+        self.shift = not self.shift
+        self.build_keys()
+
+    def on_symbols(self, _button):
+        self.symbols = not self.symbols
+        self.shift = False
+        self.build_keys()
+
+    def on_toggle_keys(self, _button):
+        self.keys_revealer.set_reveal_child(not self.keys_revealer.get_reveal_child())
+        self.entry.grab_focus()
+
+    def tick(self):
+        now = datetime.datetime.now()
+        self.time.set_label(now.strftime(self.clock))
+        self.date.set_label(now.strftime("%A %-d %B"))
+        return True
+
+    def set_status(self, text, error=False):
+        self.messages.set_visible_child(self.status)
+        self.status.set_label(text)
+        if error:
+            self.status.add_css_class("error")
+        else:
+            self.status.remove_css_class("error")
+
+    def on_unlock(self, *_):
+        password = self.entry.get_text()
+        if self.checking:
+            return
+        if not password:
+            self.entry.grab_focus()
+            return
+        self.checking = True
+        self.entry.set_sensitive(False)
+        self.button.set_sensitive(False)
+        self.set_status("Checking…")
+
+        def work():
+            ok = False
+            try:
+                ok = pam_check.check(password)
+                if ok:
+                    pam_check.open_keyring(password)
+            except Exception as error:  # noqa: BLE001 - and it can be tried again
+                print(f"zen-lock: the check: {type(error).__name__}", flush=True)
+            GLib.idle_add(self.on_checked, ok)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_checked(self, ok):
+        self.checking = False
+        self.entry.set_text("")
+        if ok and (PREVIEW or send_control("screen-lock off")):
+            self.set_status("Unlocking…")
+            self.get_application().leave()
+            return False
+        self.entry.set_sensitive(True)
+        self.button.set_sensitive(True)
+        self.set_status("Zen doesn't answer. Try again." if ok
+                        else "Wrong password. Try again.", error=True)
+        self.entry.grab_focus()
+        return False
+
+
+class LockApp(Gtk.Application):
+    def __init__(self, running, plain):
+        # (only_one() has the say: one that is about to leave makes way)
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.ALLOW_REPLACEMENT
+                         | Gio.ApplicationFlags.REPLACE)
+        self.running, self.plain = running, plain
+        self.window = None
+        self.seen_locked = self.leaving = False
+
+    def do_activate(self):
+        if self.window is None:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.window = LockWindow(self, self.plain)
+            if not PREVIEW:
+                set_locked_hint(True)
+                GLib.timeout_add(400, self.watch_lock)
+        self.window.present()
+        self.window.entry.grab_focus()
+
+    def watch_lock(self):
+        """Unlocked some other way: nothing left to do."""
+        self.watched = getattr(self, "watched", 0) + 1
+        if os.path.exists(LOCKED_FILE):
+            self.seen_locked = True
+        elif self.seen_locked or self.watched > 15:  # or Zen can't lock
+            self.leave()
+            return False
+        return True
+
+    def leave(self):
+        """Out of sight at once, and gone when logind knows (it looks up who
+        told it, so not before)."""
+        if PREVIEW:
+            self.quit()
+        if self.leaving or PREVIEW:
+            return
+        self.leaving = True
+        self.window.set_visible(False)
+        os.truncate(RUN_FILE, 0)
+        if self.running is not True:
+            self.running.close()
+        GLib.timeout_add(1500, self.quit)
+        set_locked_hint(False, self.quit)
+
+
+if __name__ == "__main__":
+    if not (MISSING or PREVIEW):
+        send_control("screen-lock on")  # first of all: whatever fails below
+    running, died = (True, False) if PREVIEW else only_one()
+    sys.exit(LockApp(running, died).run(sys.argv[:1]) if running else 0)

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+# Python leaves its caches in the program folder
+[ "$1" = remove ] || [ "$1" = purge ] && rm -rf /opt/atrium || true

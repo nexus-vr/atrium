@@ -1,0 +1,5 @@
+#!/bin/sh
+# Zen runs this when a window's ✦ button is pressed ($1 = the window's id):
+# the Hermes panel opens with that window as what "this" means (listening
+# starts when the user clicks its input field).
+exec "${ZEN_HOME_DIR:-/opt/atrium/zen-home}/hermes/zen-hermes" --about "$1"

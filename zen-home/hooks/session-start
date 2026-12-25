@@ -1,0 +1,92 @@
+#!/bin/sh
+# Zen runs this once at login (WAYLAND_DISPLAY is Zen's).
+Z=${ZEN_HOME_DIR:-/opt/atrium/zen-home}
+# Ubuntu's own defaults and GNOME's apps go by the desktop's name.
+export XDG_CURRENT_DESKTOP=zen:ubuntu:GNOME
+
+# Background services (the desktop portal especially) start with whatever
+# environment the last desktop left behind, usually GNOME's: the portal then
+# waits for GNOME Shell and every GTK4 app hangs ~25 s at startup. Point them
+# at Zen, and restart any portal already started with the old settings.
+# (systemd's keep the short name they always had: some are programs of yours
+# that have nothing to do with the desktop. D-Bus's get the whole one.)
+dbus-update-activation-environment --systemd \
+  WAYLAND_DISPLAY ${DISPLAY:+DISPLAY} XDG_CURRENT_DESKTOP=zen XDG_SESSION_TYPE=wayland
+dbus-update-activation-environment XDG_CURRENT_DESKTOP
+# (D-Bus hands on what it is given to systemd: with the long name there, the portal waits for
+# GNOME Shell after all, and Chrome and others open no window for a minute and a half)
+systemctl --user set-environment XDG_CURRENT_DESKTOP=zen
+systemctl --user stop xdg-desktop-portal.service xdg-desktop-portal-gtk.service \
+  xdg-desktop-portal-gnome.service 2>/dev/null
+systemctl --user reset-failed xdg-desktop-portal.service \
+  xdg-desktop-portal-gtk.service xdg-desktop-portal-gnome.service 2>/dev/null
+# Something can still start the portal too early and it hangs "activating",
+# freezing every GTK4 app that opens. Check a few times and restart it.
+(for wait in 6 10 20; do
+   sleep $wait
+   if [ "$(systemctl --user is-active xdg-desktop-portal.service)" = activating ]; then
+     systemctl --user restart xdg-desktop-portal-gtk.service xdg-desktop-portal.service
+   fi
+ done) >/dev/null 2>&1 &
+
+# (libadwaita would keep the look of the login for good, whatever Settings says)
+unset ADW_DEBUG_COLOR_SCHEME
+# Tell zen-open (used by Hermes and scripts) where this desktop is.
+# (DISPLAY: Zen's Xwayland, for X11 apps; it starts when the first one opens)
+printf 'WAYLAND_DISPLAY=%s\nDISPLAY=%s\nXDG_CURRENT_DESKTOP=%s\nXDG_SESSION_TYPE=wayland\nGTK_THEME=%s\n' \
+  "$WAYLAND_DISPLAY" "$DISPLAY" "$XDG_CURRENT_DESKTOP" "${GTK_THEME:-shadcn}" \
+  > "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-session.env"
+# (the package keeps its theme and icons in a folder of its own: apps started from outside need its place)
+[ -z "$XDG_DATA_DIRS" ] || printf 'XDG_DATA_DIRS=%s\n' "$XDG_DATA_DIRS" \
+  >> "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-session.env"
+# Started locked, if you want that (the bar's Power tab): the login itself asks for no password.
+if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/zen-desktop/lock-at-login" ]; then
+  timeout 2 sh -c 'echo screen-lock on > "$1"' sh "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-control"
+fi
+# The headset: opens Atrium's app on it and keeps it awake while this runs.
+"$Z"/headset/zen-headset-link >/dev/null 2>&1 &
+# Play the desktop's sound in the headset.
+"$Z"/headset/zen-headset-audio >/dev/null 2>&1 &
+# The launcher, in the background so it opens instantly.
+"$Z"/zen-home --hidden >/dev/null 2>&1 &
+# The top bar, a curved dock that goes with you (clock, Wi-Fi, sound, power).
+"$Z"/bar/zen-bar >/dev/null 2>&1 &
+# The desktop service: keyboard shortcuts, media keys, the password dialog,
+# screenshots, log out, drives (what GNOME Shell does in the background).
+pkill -f 'zen-home/shell/zen-shell$' 2>/dev/null
+mkdir -p "$HOME/.local/state/zen"
+"$Z"/shell/zen-shell \
+  >"$HOME/.local/state/zen/zen-shell.log" 2>&1 &
+# Atrium, as the orb riding on the top bar (Zen docks it there). At the very first
+# login the card with the controls lies over that place: Atrium comes when you close it.
+(
+  left=180
+  while [ ! -e "$HOME/.local/state/zen/guide-seen" ] && [ $left -gt 0 ]; do
+    [ -p "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-control" ] || exit
+    sleep 1; left=$((left - 1))
+  done
+  exec "$Z"/hermes/zen-hermes --orb
+) >/dev/null 2>>"$HOME/.local/state/zen/zen-hermes.err" &
+# Only Atrium starts with the desktop; the other agents open from the bar's
+# Agents menu when wanted.
+# Notes pinned in the room come back where you left them (well, in front of you).
+"$Z"/notes/zen-note --restore >/dev/null 2>&1 &
+# Atrium's voice: owns the microphone and speaker (voice typing, asking,
+# spoken replies, live calls); loads the speech model now so it's instant.
+"$Z"/voice/zen-voice >/dev/null 2>>"$HOME/.local/state/zen/zen-voice.err" &
+# The agent API (zen-agent, and the zen_* tools for Hermes and Claude): a
+# fresh daemon with this session's display, warmed up before the first call.
+pkill -f 'agent/zen-agentd( |$)' 2>/dev/null
+mkdir -p "$HOME/.local/state/zen"
+"$Z"/agent/zen-agentd \
+  >>"$HOME/.local/state/zen/zen-agentd.err" 2>&1 &
+# The same API over HTTP for other AI tools (127.0.0.1:7710, token in
+# $XDG_RUNTIME_DIR/zen-agent-http.token, new each login).
+pkill -f 'zen-home/agent/zen-agent-http' 2>/dev/null
+"$Z"/agent/zen-agent-http \
+  >>"$HOME/.local/state/zen/zen-agent-http.err" 2>&1 &
+# What else belongs to the session: every file in session.d starts by itself,
+# in the order of their names; what it says goes to ~/.local/state/zen/NAME.log.
+for part in "$Z"/hooks/session.d/*; do
+  [ -f "$part" ] && "$part" >"$HOME/.local/state/zen/${part##*/}.log" 2>&1 &
+done

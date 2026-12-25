@@ -1,0 +1,17 @@
+= Build the Atrium headset app
+
+The paths to the Android SDK and NDK, the OpenXR loader, and the gRPC build for
+Android go in `local.properties` (not committed): `sdk.dir`, `ndk.version`,
+`ovr_openxr_mobile_sdk.dir`, `protoc`, `grpc_cpp_plugin`, `grpc_sysroot` and
+`cmake.dir`. Use the same NDK version for gRPC and this app.
+
+[source, shell]
+----
+$ git submodule update --init --recursive
+$ JAVA_HOME=/path/to/jdk17 ./gradlew assembleDebug
+----
+
+The APK lands in `app/build/outputs/apk/debug/`. On login, the session installs
+it on the Quest if it is newer than the one there, then opens it.
+
+The Quest needs developer mode on and USB debugging allowed for this computer.

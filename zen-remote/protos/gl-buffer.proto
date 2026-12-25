@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package zen.remote;
+
+import "common.proto";
+
+service GlBufferService
+{
+  rpc New(NewResourceRequest) returns (EmptyResponse);
+
+  rpc Delete(DeleteResourceRequest) returns (EmptyResponse);
+
+  rpc GlBufferData(GlBufferDataRequest) returns (EmptyResponse);
+}
+
+message GlBufferDataRequest
+{
+  uint64 id = 1;
+  uint32 target = 2;
+  uint32 usage = 3;
+  bytes data = 4;
+}

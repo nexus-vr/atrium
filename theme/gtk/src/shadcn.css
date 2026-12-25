@@ -1,0 +1,32 @@
+/* windows: solid, one layer; the Display menu can make them see-through */
+window.background, .background { background-color: #0a0a0a; color: #fafafa; }
+window.background > contents, .background .background { background-color: transparent; }
+/* menus and dialogs: solid, a step lighter, with a line that can be seen from where you sit */
+popover.background, popover > contents, window.dialog.background, window.messagedialog.background,
+.background sheet.background { background-color: #1d1d1d; }
+window.dialog.background, window.messagedialog.background, .background sheet.background {
+  outline: 1px solid #737373; outline-offset: -1px; border-radius: 20px; }
+headerbar { box-shadow: inset 0 -1px #262626; }
+button.suggested-action, button.default { background: #fafafa; color: #171717; }
+entry, spinbutton, .linked > entry { border-radius: 10px; box-shadow: inset 0 0 0 1px #262626; background: #0a0a0a; }
+entry:focus-within { box-shadow: inset 0 0 0 1px #525252, 0 0 0 3px rgba(212, 212, 216, 0.2); outline: none; }
+.card, list.boxed-list { border-radius: 14px; box-shadow: 0 0 0 1px #262626; }
+popover > contents { border-radius: 18px; border: 1px solid #737373; box-shadow: none; }
+popover > contents modelbutton:hover, popover > contents row:hover { background-color: #404040; }
+/* selection: zinc instead of Adwaita blue */
+*:selected, selection, treeview.view:selected, row:selected, flowboxchild:selected,
+menuitem:hover, modelbutton:hover {
+  background-color: #262626;
+  color: #fafafa;
+}
+scrollbar slider { background-color: #404040; border-radius: 9999px; }
+/* buttons: shadcn "secondary" (filled) and "ghost" (flat) */
+button { background-image: none; background-color: #262626; color: #fafafa; border: none; border-radius: 10px; font-weight: 500; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }
+button:hover { background-color: #333333; }
+button:active, button:checked { background-color: #404040; }
+button:disabled { opacity: 0.5; }
+button.flat, headerbar button, .toolbar button, button.image-button.flat { background-color: transparent; }
+button.flat:hover, headerbar button:hover { background-color: #262626; }
+button.suggested-action:hover, button.default:hover { background-color: #e5e5e5; }
+button.destructive-action { background-color: #fda4af; color: #1a1816; }
+/*@contrast placeholder { opacity: 0.85; } button:disabled { opacity: 0.7; } @*/

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Zen runs this with "on" when the screen locks, and again if the lock panel
+# closes while still locked: it starts the panel (lock/zen-lock, which makes
+# sure that there is only one).
+[ "$1" = on ] || exit 0
+Z=${ZEN_HOME_DIR:-/opt/atrium/zen-home}
+[ -r "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-session.env" ] && \
+  export $(cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-session.env" | xargs)
+# Nobody gets to talk to Atrium from behind the lock: voice typing stops and
+# a live call ends.
+timeout 2 "$Z/voice/zen-voice" stop >/dev/null 2>&1
+timeout 2 "$Z/voice/zen-voice" call-end >/dev/null 2>&1
+ZEN_LOCK_MISSING=1 exec "$Z/lock/zen-lock" >/dev/null 2>>"$HOME/.local/state/zen/zen-lock.err"

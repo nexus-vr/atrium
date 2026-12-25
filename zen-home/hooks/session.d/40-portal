@@ -1,0 +1,80 @@
+#!/usr/bin/python3
+"""Tells the desktop portal that Atrium itself answers when an app wants to
+share the screen, and so on. Three small files in your home folder say so:
+which questions (~/.config/xdg-desktop-portal/zen-portals.conf, for Zen only;
+your own lines stay), who answers, and how to start it.
+
+    40-portal              at every login; does nothing if they are right
+    40-portal uninstall    takes them away again
+"""
+import os
+import subprocess
+import sys
+
+ANSWERS = ["ScreenCast", "Screenshot", "Background", "Wallpaper", "GlobalShortcuts",
+           "InputCapture"]
+
+HOME = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+NAME = "org.freedesktop.impl.portal.desktop.atrium"
+if os.path.exists("/usr/share/xdg-desktop-portal/portals/atrium.portal"):
+    sys.exit()  # installed as a package, which brings these files
+OURS = {
+    f"{DATA}/xdg-desktop-portal/portals/atrium.portal":
+        f"[portal]\nDBusName={NAME}\nUseIn=zen\nInterfaces="
+        + "".join(f"org.freedesktop.impl.portal.{one};" for one in ANSWERS) + "\n",
+    f"{DATA}/dbus-1/services/{NAME}.service":
+        f"[D-BUS Service]\nName={NAME}\nExec={HOME}/portal/zen-portal\n",
+}
+CHOICE = f"{CONFIG}/xdg-desktop-portal/zen-portals.conf"
+START = "# Portals for the Zen desktop, written by Atrium (hooks/session.d/40-portal)\n" \
+        "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Secret=gnome-keyring\n"
+
+
+def read(path):
+    try:
+        with open(path) as file:
+            return file.read()
+    except OSError:
+        return None
+
+
+def write(path, text):
+    """True if something changed; None takes the file away."""
+    if read(path) == text:
+        return False
+    if text is None:
+        os.remove(path)
+        return True
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as file:
+        file.write(text)
+    os.replace(path + ".tmp", path)
+    return True
+
+
+def choice(install):
+    """zen-portals.conf with our lines (they end in =atrium), or without."""
+    text = read(CHOICE)
+    if text is None and not install:
+        return None
+    lines = [line for line in (text or START).splitlines() if not line.endswith("=atrium")]
+    if install:
+        if "[preferred]" not in lines:
+            lines.append("[preferred]")
+        at = lines.index("[preferred]") + 1
+        lines[at:at] = [f"org.freedesktop.impl.portal.{one}=atrium" for one in ANSWERS]
+    text = "\n".join(lines) + "\n"
+    return None if text == START and not install else text
+
+
+install = sys.argv[1:] != ["uninstall"]
+changed = [write(path, text if install else None) for path, text in OURS.items()]
+if any(changed + [write(CHOICE, choice(install))]):
+    # who starts programs for the bus, and a portal that already runs, look again
+    for command in (["busctl", "--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                     "org.freedesktop.DBus", "ReloadConfig"],
+                    ["systemctl", "--user", "try-restart", "xdg-desktop-portal.service"]):
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print("portals: Atrium answers for " + ", ".join(ANSWERS) if install else "portals: as before")

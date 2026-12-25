@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""zen-environment: choose the room around you in the headset.
+
+  zen-environment list          every environment (* marks the current one)
+  zen-environment current       the current one's name
+  zen-environment set NAME      choose one; the room changes in place
+  zen-environment set NAME --json
+
+Environments are folders with env.toml (+ sky.jpg): your own in
+~/.config/zen-desktop/environments/, Atrium's in the installed zennist
+(made by zennist/environments/make_environments.py). The choice is
+kept in ~/.config/zen-desktop/environment.
+"""
+
+import json
+import os
+import signal
+import sys
+import tomllib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+FORK = os.path.dirname(os.path.dirname(HERE))
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+CHOICE = os.path.join(CONFIG_HOME, "zen-desktop", "environment")
+DIRS = [
+    os.path.join(CONFIG_HOME, "zen-desktop", "environments"),
+    os.path.join(FORK, "share", "zennist", "environments"),
+    os.path.join(FORK, "prefix", "share", "zennist", "environments"),
+]
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+
+
+def environments():
+    """{name: (folder, env.toml contents)}, your own first."""
+    found = {}
+    for base in DIRS:
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            folder = os.path.join(base, name)
+            path = os.path.join(folder, "env.toml")
+            if name in found or not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "rb") as f:
+                    found[name] = (folder, tomllib.load(f))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+    return found
+
+
+def current():
+    try:
+        with open(CHOICE) as f:
+            name = f.read().split()[0]
+    except (OSError, IndexError):
+        name = "vanta"
+    return name
+
+
+def check(folder, env):
+    """Problems that would make zennist skip the picture (it then falls back
+    to the gradient, so the room still comes up)."""
+    image = env.get("sky", {}).get("image")
+    if not image:
+        return None
+    path = image if image.startswith("/") else os.path.join(folder, image)
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            if im.format != "JPEG":
+                return f"{path} is not a JPEG"
+            if im.width > 8192 or im.height > 4096:
+                return f"{path} is larger than 8192x4096"
+            im.load()  # decodes all of it
+    except ImportError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        return f"{path}: {e}"
+    return None
+
+
+def reload_room():
+    """Asks the running zennist to start over in place. Only one that said
+    it can (in zennist.pid, written after it started) gets the signal: an
+    older zennist would quit, and Zen ends the session when it does."""
+    try:
+        with open(os.path.join(RUNTIME, "zennist.pid")) as f:
+            pid_text, *rest = f.read().split()
+        pid = int(pid_text)
+        if rest[:1] != ["reload"]:
+            return False
+        # its program, not its name: a reloaded one may be called "exe"
+        program = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        if os.path.basename(program) != "zennist":  # (deleted: reinstalled)
+            return False
+        # the file must be this process's, not left from an earlier one
+        with open(f"/proc/{pid}/stat") as f:
+            start_ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            boot = next(int(l.split()[1]) for l in f if l.startswith("btime"))
+        started = boot + start_ticks / os.sysconf("SC_CLK_TCK")
+        if os.path.getmtime(os.path.join(RUNTIME, "zennist.pid")) + 2 < started:
+            return False
+        os.kill(pid, signal.SIGUSR1)
+        return True
+    except (OSError, ValueError, StopIteration, IndexError):
+        return False
+
+
+def main(argv):
+    as_json = "--json" in argv
+    args = [a for a in argv if a != "--json"]
+    cmd = args[0] if args else "list"
+    envs = environments()
+    now = current()
+    if cmd == "list":
+        rows = [{"name": n, "title": e.get("title", n), "ui": e.get("ui", "dark"),
+                 "description": e.get("description", ""), "current": n == now}
+                for n, (_, e) in envs.items()]
+        if as_json:
+            print(json.dumps(rows, indent=1))
+        else:
+            for r in rows:
+                print(f"{'*' if r['current'] else ' '} {r['name']:<10} {r['ui']:<5}  "
+                      f"{r['title']}: {r['description']}")
+        return 0
+    if cmd == "current":
+        print(json.dumps({"name": now}) if as_json else now)
+        return 0
+    if cmd == "set" and len(args) == 2:
+        name = args[1]
+        if name not in envs:
+            print(f"zen-environment: no environment called {name!r} "
+                  f"(try: {', '.join(envs)})", file=sys.stderr)
+            return 1
+        problem = check(*envs[name])
+        if problem:
+            print(f"zen-environment: {problem}", file=sys.stderr)
+            return 1
+        os.makedirs(os.path.dirname(CHOICE), exist_ok=True)
+        with open(CHOICE + ".tmp", "w") as f:
+            f.write(name + "\n")
+        os.replace(CHOICE + ".tmp", CHOICE)
+        live = reload_room()
+        result = {"name": name, "ui": envs[name][1].get("ui", "dark"),
+                  "applied": "now" if live else "next login"}
+        if as_json:
+            print(json.dumps(result))
+        else:
+            print(f"{name}: " + ("the room is changing now" if live else
+                                 "applies at the next login (this room can't reload)"))
+        return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

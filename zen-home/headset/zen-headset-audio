@@ -1,0 +1,114 @@
+#!/bin/bash
+# The desktop's sound in the Quest, and your voice from it, while Zen runs.
+#
+# Adds a "Quest headset" sound output and makes it the default, so apps play
+# into it; its sound is streamed over USB to the headset app, which plays it.
+# When Zen closes, the previous output (your speakers) is the default again
+# and "Quest headset" is removed. One copy per user.
+#
+# While the headset's app runs there is also a microphone "Atrium headset" for
+# every app, as if you had plugged one in: the default one, unless you chose
+# another in Settings. The headset only listens while an app does. (Voice
+# typing and the live call ask the headset themselves; when it can't give its
+# microphone they take the default one, so this one mustn't be there then.)
+RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+exec 9>"$RUNTIME/zen-headset-audio.lock"
+flock -n 9 || exit 0
+
+SINK=quest_headset
+PORT=50053
+MIC=atrium_headset
+MIC_PORT=50052
+MIC_PIPE="$RUNTIME/zen-microphone"
+LOG="$HOME/.local/state/zen/headset.log"
+log() { echo "$(date +%T) audio: $*" >> "$LOG"; }
+
+# Those left by an earlier run that didn't finish cleanly.
+for module in $(pactl list short modules | grep -e "sink_name=$SINK" -e "source_name=$MIC" | cut -f1); do
+  pactl unload-module "$module"
+done
+
+previous=$(pactl get-default-sink)
+module=$(pactl load-module module-null-sink sink_name=$SINK \
+  rate=48000 channels=2 sink_properties=device.description="Quest\ headset")
+pactl set-default-sink $SINK
+# Apps already playing move over too.
+for input in $(pactl list short sink-inputs | awk '{print $1}'); do
+  pactl move-sink-input "$input" $SINK 2>/dev/null
+done
+log "sound now goes to the headset (was $previous)"
+
+# Sends the headset's microphone into the pipe while an app listens. Ends, and
+# takes the microphone away, if the headset won't give it.
+microphone() {
+  local source feed="" since
+  source=$(pactl list short sources | awk -v name=$MIC '$2 == name {print $1}')
+  trap '[ -n "$feed" ] && kill "$feed" 2>/dev/null; exit 0' TERM
+  while read -r ${feed:+-t 0.3} event || [ $? -gt 128 ]; do  # > 128: only the time is up
+    if [ -n "$feed" ] && ! kill -0 "$feed" 2>/dev/null; then  # the headset hung up
+      feed=""
+      if [ $((SECONDS - since)) -lt 2 ]; then
+        log "the headset doesn't give its microphone"
+        pactl unload-module "$mic_module"
+        exit
+      fi
+    elif [[ "$event" != *source-output* ]]; then
+      continue
+    fi
+    if pactl list short source-outputs | awk -v s="$source" '$2 == s {f = 1} END {exit !f}'; then
+      [ -n "$feed" ] && continue
+      socat -u TCP:127.0.0.1:$MIC_PORT,nodelay PIPE:"$MIC_PIPE" 2>/dev/null 9>&- &
+      feed=$! since=$SECONDS
+      log "an app listens to the headset's microphone"
+    elif [ -n "$feed" ]; then
+      kill "$feed" 2>/dev/null
+      feed=""
+      timeout 0.1 cat "$MIC_PIPE" >/dev/null  # not for the next one to hear
+      log "no app listens any more"
+    fi
+  done < <(echo source-output; exec pactl subscribe 9>&-)
+}
+
+forget_microphone() {
+  [ -n "$ear" ] && kill "$ear" 2>/dev/null
+  [ -n "$mic_module" ] && pactl unload-module "$mic_module" 2>/dev/null
+  ear="" mic_module=""
+}
+
+cleanup() {
+  [ -n "$stream" ] && kill "$stream" 2>/dev/null
+  forget_microphone
+  pactl set-default-sink "$previous" 2>/dev/null
+  for input in $(pactl list short sink-inputs | awk '{print $1}'); do
+    pactl move-sink-input "$input" "$previous" 2>/dev/null
+  done
+  pactl unload-module "$module" 2>/dev/null
+  log "sound back on $previous"
+}
+trap 'cleanup; exit 0' EXIT INT TERM HUP
+
+stream="" ear="" mic_module="" refused=""
+while pgrep -x zen-desktop >/dev/null; do
+  if [ -n "$stream" ] && kill -0 "$stream" 2>/dev/null; then  # its app is there
+    if [ -n "$mic_module" ]; then
+      kill -0 "$ear" 2>/dev/null || { mic_module="" refused=$stream; }
+    elif [ "$refused" != "$stream" ] && adb forward tcp:$MIC_PORT tcp:$MIC_PORT >/dev/null 2>&1; then
+      mic_module=$(pactl load-module module-pipe-source source_name=$MIC file="$MIC_PIPE" \
+        format=s16le rate=16000 channels=1 \
+        source_properties="\"device.description='Atrium headset' priority.session=2500\"")
+      microphone &
+      ear=$!
+    fi
+  else
+    forget_microphone
+    if adb get-state >/dev/null 2>&1 && adb forward tcp:$PORT tcp:$PORT >/dev/null 2>&1; then
+      # 10 ms chunks keep the delay low
+      parec -d $SINK.monitor --format=s16le --rate=48000 --channels=2 \
+        --latency-msec=10 --process-time-msec=10 --raw \
+        | socat -u - TCP:127.0.0.1:$PORT,nodelay 2>/dev/null &
+      stream=$!
+      log "streaming to the headset"
+    fi
+  fi
+  sleep 2
+done

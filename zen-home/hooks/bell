@@ -1,0 +1,3 @@
+#!/bin/sh
+# Zen runs this when a terminal or an app rings the bell: shell/parts/sounds.py plays it.
+exec "${0%/*}/shortcut" bell

@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Emoji picker (Super+. or Super+;), as on Ubuntu and Windows.
+
+Opens GTK's emoji chooser (search, categories, recently used) in front of
+you. The emoji you pick goes into the window you were typing in, and onto the
+clipboard too. Escape or clicking away closes it.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+APP_ID = "dev.atrium.Emoji"
+HERE = os.path.dirname(os.path.realpath(__file__))
+AGENT = os.path.join(HERE, "..", "agent", "zen-agent")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+WINDOWS = os.path.join(RUNTIME, "zen-windows.json")
+
+# (a fully see-through window is never shown by Zen: the header is the window)
+CSS = b"""
+window.emoji {
+  background-color: @window_bg_color;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 24px;
+}
+.emoji-title { font-weight: 600; font-size: 14px; }
+.emoji-hint { font-size: 13px; color: alpha(@window_fg_color, 0.6); }
+"""
+
+
+def send_control(command):
+    try:
+        fd = os.open(os.path.join(RUNTIME, "zen-control"), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, (command + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def focused_window():
+    """The window that had the keyboard (id, title): the emoji goes there."""
+    try:
+        with open(WINDOWS) as f:
+            for w in json.load(f):
+                if w.get("focused") and w.get("kind", "app") == "app" \
+                        and w.get("app_id") != APP_ID:
+                    return w["id"], w.get("title") or w.get("app_id") or ""
+    except (OSError, ValueError, KeyError):
+        pass
+    return None, ""
+
+
+class EmojiApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.window = None
+        self.target = None
+        self.picked = None
+
+    def do_activate(self):
+        if self.window is not None:  # Super+. again: close it
+            self.window.close()
+            return
+        self.target, target_title = focused_window()
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.window = Gtk.ApplicationWindow(application=self, title="Emoji")
+        self.window.add_css_class("emoji")
+        self.window.set_decorated(False)
+        self.window.set_default_size(340, -1)
+        self.window.set_resizable(False)
+        header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        header.set_margin_top(10)
+        header.set_margin_bottom(10)
+        header.set_margin_start(14)
+        header.set_margin_end(14)
+        title = Gtk.Label(label="Emoji", xalign=0)
+        title.add_css_class("emoji-title")
+        header.append(title)
+        if len(target_title) > 24:  # the box is narrow, and "Esc closes" should stay in view
+            target_title = target_title[:23].rstrip() + "…"
+        where = f"Goes into {target_title}" if self.target else "Copied to the clipboard"
+        hint = Gtk.Label(label=where + " · Esc closes", xalign=0)
+        hint.add_css_class("emoji-hint")
+        hint.set_ellipsize(3)  # end
+        header.append(hint)
+        self.window.set_child(header)
+        anchor = header
+
+        chooser = Gtk.EmojiChooser(has_arrow=False)
+        chooser.set_parent(anchor)
+        chooser.set_position(Gtk.PositionType.BOTTOM)
+        chooser.set_offset(0, 18)  # below the window, which ends below its words
+        chooser.connect("emoji-picked", self.on_picked)
+        chooser.connect("closed", lambda *_: GLib.idle_add(self.finish))
+        self.chooser = chooser
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.window.add_controller(keys)
+        self.window.connect("close-request", lambda *_: self.finish() or True)
+        # the popover only once the window is on screen: a popup on a window
+        # Zen hasn't shown yet has nowhere to go
+        self.window.present()
+        self.waited = 0
+        GLib.timeout_add(100, self.open_when_shown)
+
+    def open_when_shown(self):
+        """Pop the chooser up once Zen lists the window (it shows it a little
+        after GTK thinks it's mapped)."""
+        self.waited += 1
+        try:
+            with open(WINDOWS) as f:
+                mine = [w["id"] for w in json.load(f) if w.get("app_id") == APP_ID]
+        except (OSError, ValueError, KeyError):
+            mine = []
+        if mine:
+            # at eye level, a little nearer than windows: the chooser hangs
+            # below it and stays clear of the bar
+            send_control(f"place {mine[0]} 0 0.15 0.72")
+        if mine or self.waited > 40:
+            GLib.timeout_add(250, self.open_chooser)
+            return False
+        return True
+
+    def open_chooser(self):
+        self.chooser.popup()
+        # Enter in the search box picks the first result (GTK's own chooser
+        # only does after Down)
+        for entry in self.descendants(self.chooser):
+            if isinstance(entry, Gtk.SearchEntry):
+                entry.connect("activate", self.pick_first)
+                break
+        return False
+
+    @staticmethod
+    def descendants(widget):
+        child = widget.get_first_child()
+        while child is not None:
+            yield child
+            yield from EmojiApp.descendants(child)
+            child = child.get_next_sibling()
+
+    @staticmethod
+    def shown(widget, top):
+        """Showing: visible and not filtered out, up to the chooser."""
+        while widget is not None and widget is not top:
+            if not widget.get_visible() or not widget.get_child_visible():
+                return False
+            widget = widget.get_parent()
+        return True
+
+    def pick_first(self, _entry):
+        for child in self.descendants(self.chooser):
+            if isinstance(child, Gtk.FlowBoxChild) and self.shown(child, self.chooser):
+                child.activate()
+                return
+
+    def on_key(self, _controller, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.finish()
+            return True
+        return False
+
+    def on_picked(self, _chooser, text):
+        self.picked = text
+
+    def finish(self):
+        if getattr(self, "finished", False):
+            return False
+        self.finished = True
+        text = self.picked
+        if text:  # wl-copy keeps it after this app quits (GTK's wouldn't)
+            try:
+                subprocess.Popen(["wl-copy", "--", text], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+        # the pop-up goes first, then its window a moment later (never a
+        # window with its pop-up still open)
+        self.chooser.popdown()
+        if self.window is not None:
+            GLib.timeout_add(120, lambda: self.window.set_visible(False) or False)
+        if text and self.target:
+            # the window closes, the one you were in gets the keyboard back,
+            # and the emoji is typed there (the agent types into X11 apps too)
+            target = str(self.target)
+
+            def type_it():
+                subprocess.run([AGENT, "focus", f"window={target}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10)
+                subprocess.run([AGENT, "type", f"text={text}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10)
+                GLib.idle_add(self.quit)
+            import threading
+            threading.Thread(target=type_it, daemon=True).start()
+            GLib.timeout_add_seconds(15, self.quit)  # never left behind
+        elif self.target:  # closed without a pick: back to where you were
+            target = str(self.target)
+
+            def refocus():
+                subprocess.run([AGENT, "focus", f"window={target}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10)
+                GLib.idle_add(self.quit)
+            import threading
+            threading.Thread(target=refocus, daemon=True).start()
+            GLib.timeout_add_seconds(15, self.quit)
+        else:
+            GLib.timeout_add(100, self.quit)
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(EmojiApp().run(sys.argv[:1]))

@@ -1,0 +1,433 @@
+#!/usr/bin/python3
+"""zen-cast: a window, or what you see, as moving pictures for somebody else.
+
+    zen-cast share view WHO POINTER          what the headset shows, as a PipeWire
+    zen-cast share 12 WHO POINTER            stream (or window 12); prints its node
+    zen-cast share focused WHO               whichever window has the keyboard, for
+                                             a remote desktop
+    zen-cast record FILE.mp4 view            a film of what the headset shows
+    zen-cast record FILE.webm 12 [X Y W H]   of a window, or a part of it
+
+One process for each. While it runs somebody may see or record something, and
+the bar shows it (sharing.py). It ends on SIGTERM, which is what the bar's sign
+sends (exit code 2); when whoever started it is gone (its input closes); when the
+window closes; and when nobody is left to show that it runs.
+"""
+import json
+import mmap
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+import cairo
+import gi
+
+gi.require_version("GLibUnix", "2.0")
+gi.require_version("Gst", "1.0")
+gi.require_version("GstApp", "1.0")
+from gi.repository import (Gio, GLib, GLibUnix, Gst,  # noqa: E402
+                           GstApp)  # noqa: F401 - appsrc's methods
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "look")]
+import atrium_theme  # noqa: E402
+import one_window  # noqa: E402
+import sharing  # noqa: E402
+from one_window import LOCKED, RUNTIME, WINDOWS, windows  # noqa: E402
+
+TYPING = os.path.join(RUNTIME, "zen-text-input.json")  # what you type in, from Zen
+VIEW = (1280, 720)
+# Both eyes side by side: the middle of the right one. (The part of a Quest 2's
+# 3664 by 1920 that scrcpy's users cut out as well.) Otherwise the whole picture.
+ONE_EYE = ("crop='if(gt(a,1.6),iw*0.4367,iw)':'if(gt(a,1.6),ih*0.4688,ih)'"
+           ":'if(gt(a,1.6),iw*0.5505,0)':'if(gt(a,1.6),ih*0.2656,0)'")
+IN_HEADSET = "/sdcard/atrium-recording.mp4"
+
+
+def adb(*command, timeout=8):
+    try:
+        return subprocess.run(["adb", *command], capture_output=True, text=True,
+                              timeout=timeout).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class Work:
+    """Something that somebody may see or record, from now until end()."""
+
+    def __init__(self):
+        self.loop, self.over, self.why, self.code = GLib.MainLoop(), False, "", 0
+
+    def run(self, kind, what, who="", window=0):
+        sharing.add(kind, what, who, window)
+        for number in (signal.SIGTERM, signal.SIGINT):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, number, self.end, "", 2)
+        GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.HUP | GLib.IOCondition.ERR, lambda *_: self.end())
+        self._watch_sign()
+        try:
+            self.start()
+            self.loop.run()
+        finally:
+            sharing.remove()
+            self.stop()
+        if self.why:
+            print(self.why, file=sys.stderr)
+        return self.code
+
+    def _watch_sign(self):
+        """Nobody shows that this runs, or could stop it: then it doesn't."""
+        waiting = {}
+
+        def gone(_bus, name):
+            waiting[name] = GLib.timeout_add_seconds(5, self.end, "Nothing showed that it ran")
+
+        def there(_bus, name, _owner):
+            if name in waiting:
+                GLib.source_remove(waiting.pop(name))
+        for name in ("dev.atrium.Bar", "dev.atrium.Shell"):
+            Gio.bus_watch_name(Gio.BusType.SESSION, name, Gio.BusNameWatcherFlags.NONE,
+                               there, gone)
+
+    def end(self, why="", code=0):
+        """From any thread."""
+        if not self.over:
+            self.over, self.why, self.code = True, why, code or bool(why)
+            GLib.idle_add(self._ended)
+        return False
+
+    def _ended(self):
+        self.loop.quit()
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class HeadsetFilm(Work):
+    """What you see, by the headset's own recorder: the best picture, and no
+    work for this PC. The film is fetched at the end."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def start(self):
+        # it stops by itself after 3 minutes unless told otherwise
+        self.recorder = subprocess.Popen(
+            ["adb", "shell", "screenrecord", "--bit-rate", "20000000", "--time-limit", "1800",
+             IN_HEADSET], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+        threading.Thread(target=lambda: (self.recorder.wait(), self.end()), daemon=True).start()
+
+    def stop(self):
+        adb("shell", "pkill", "-INT", "-f", IN_HEADSET)  # so that it ends the film properly
+        try:
+            self.recorder.wait(8)
+        except subprocess.TimeoutExpired:
+            self.recorder.kill()
+        adb("pull", IN_HEADSET, self.path, timeout=300)
+        adb("shell", "rm", "-f", IN_HEADSET)
+
+
+class Stream(Work):
+    """Pictures from `source` (a function, run in a thread) that go to `sink`."""
+
+    def __init__(self, source, size, sink, area=None):
+        super().__init__()
+        self.source, self.area = source, area
+        self.picture = None      # (width, height, pixels), the newest
+        self.shown_at = 0        # when a picture went out last
+        self.late = False        # the newest one hasn't yet
+        self.hidden, self.resume_at = False, 0
+        self.lock = threading.Lock()
+        self.helpers = []
+        width, height = (n // 2 * 2 for n in size)
+        self.pipeline = Gst.parse_launch(
+            "appsrc name=in is-live=true do-timestamp=true format=time max-buffers=2 "
+            "leaky-type=downstream ! videocrop name=crop ! videoconvertscale add-borders=true ! "
+            f"video/x-raw,format=BGRx,width={width},height={height},pixel-aspect-ratio=1/1 ! "
+            + sink)
+        self.input, self.crop = map(self.pipeline.get_by_name, ("in", "crop"))
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", lambda _b, m: self.end(m.parse_error()[0].message))
+        bus.connect("message::eos", lambda *_: self.loop.quit())
+
+    def start(self):
+        self.pipeline.set_state(Gst.State.PLAYING)
+        GLib.timeout_add(40, self._again)
+        threading.Thread(target=self.source, args=(self,), daemon=True).start()
+
+    def show(self, width, height, pixels, order="BGRx"):
+        """The next picture. From any thread."""
+        with self.lock:
+            now = time.monotonic()
+            if self.over or self.hidden or now < self.resume_at:
+                return
+            if self.picture is None or self.picture[:2] != (width, height):
+                if self.area:
+                    x, y, w, h = self.area
+                    self.crop.set_property("left", min(x, width - 2))
+                    self.crop.set_property("top", min(y, height - 2))
+                    self.crop.set_property("right", max(0, width - x - w))
+                    self.crop.set_property("bottom", max(0, height - y - h))
+                self.input.set_caps(Gst.Caps.from_string(
+                    f"video/x-raw,format={order},width={width},height={height},"
+                    "framerate=0/1,max-framerate=30/1"))
+            self.picture, self.late = (width, height, pixels), True
+            if now - self.shown_at > 0.03:  # 30 a second are enough
+                self._push(now)
+
+    def _push(self, now):
+        self.shown_at, self.late = now, False
+        self.input.push_buffer(Gst.Buffer.new_wrapped_bytes(GLib.Bytes.new(self.picture[2])))
+
+    def _again(self):
+        """The newest picture, if it had to wait; and now and then the same one
+        again, for whoever joins late."""
+        with self.lock:
+            now = time.monotonic()
+            if self.picture and not self.over and (self.late or now - self.shown_at > 0.4):
+                self._push(now)
+        return not self.over
+
+    def hide_secrets(self):
+        """The picture stands still while a password could be in it: on the lock
+        screen, while a box asks for one, and while you type one in any app (you
+        point at its letters on the keyboard)."""
+        def typing():
+            try:
+                with open(TYPING) as file:
+                    box = json.load(file)
+            except (OSError, ValueError):
+                return False
+            return box["active"] and box["kind"] in ("password", "pin")
+
+        def secret(w):
+            return w["app_id"] == "gcr-prompter" or (
+                w.get("kind") == "panel" and "password" in (w["title"] or "").lower())
+
+        def look(*_):
+            hide = os.path.exists(LOCKED) or typing() or any(secret(w) for w in windows())
+            with self.lock:
+                if self.hidden and not hide:  # the headset's pictures arrive a little late
+                    self.resume_at = time.monotonic() + 1.5
+                self.hidden = hide
+        self.monitors = [Gio.File.new_for_path(path).monitor_file(
+            Gio.FileMonitorFlags.WATCH_MOVES, None) for path in (WINDOWS, LOCKED, TYPING)]
+        for monitor in self.monitors:
+            monitor.connect("changed", look)
+        look()
+
+    def _ended(self):  # a film gets its last pictures and its index first
+        self.pipeline.send_event(Gst.Event.new_eos())
+        GLib.timeout_add_seconds(3, self.loop.quit)
+
+    def stop(self):
+        for helper in self.helpers:
+            helper.kill()
+        self.pipeline.set_state(Gst.State.NULL)
+
+
+def view(stream):
+    """What the headset shows: its own recorder, over USB. It stops by itself
+    now and then, and is started again."""
+    size = VIEW[0] * VIEW[1] * 4
+    last = time.monotonic()
+    while not stream.over:
+        recorder = subprocess.Popen(
+            ["adb", "exec-out", "screenrecord", "--output-format=h264", "--bit-rate", "12000000",
+             "--time-limit", "1800", "-"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        decoder = subprocess.Popen(
+            ["ffmpeg", "-loglevel", "quiet", "-fflags", "nobuffer", "-flags", "low_delay",
+             "-probesize", "32768", "-f", "h264", "-i", "-", "-vf",
+             f"{ONE_EYE},scale={VIEW[0]}:{VIEW[1]}:force_original_aspect_ratio=decrease,"
+             f"pad={VIEW[0]}:{VIEW[1]}:-1:-1", "-fps_mode", "passthrough",
+             "-pix_fmt", "bgr0", "-f", "rawvideo", "-"],
+            stdin=recorder.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        recorder.stdout.close()
+        stream.helpers = [recorder, decoder]
+        while len(pixels := decoder.stdout.read(size)) == size and not stream.over:
+            last = time.monotonic()
+            stream.show(*VIEW, pixels)
+        for helper in stream.helpers:
+            helper.kill()
+            helper.wait()
+        if time.monotonic() - last > 20:
+            stream.end("The headset sent no picture")
+        time.sleep(1)
+
+
+class Window:
+    """A window's own picture, from Zen (zen/include/zen/frame-export.h): never
+    anything in front of it. `pointer`: with a dot where you point; `menus`:
+    with its open menus."""
+
+    def __init__(self, wid, pointer=False, menus=False):
+        self.pointer = pointer
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.socket.connect(os.path.join(RUNTIME, "zen-frames"))
+        self.now = self._ask(f"window {wid}" + (" menus" if menus else ""))
+        if self.now is None:
+            raise OSError("it is gone")
+        self.size = self.now["width"], self.now["height"]
+
+    def _ask(self, text):
+        """What Zen says about the next picture, or None: the window is gone."""
+        self.socket.sendall(text.encode())
+        return self._answer()
+
+    def _answer(self):
+        data, files, *_ = socket.recv_fds(self.socket, 1024, 1)
+        if files:  # the first one, and whenever the size is another
+            self.pixels = mmap.mmap(files[0], 0)
+            os.close(files[0])
+        answer = json.loads(data or '{"closed": true}')
+        return None if "closed" in answer else answer
+
+    def _draw(self):
+        """Windows are see-through: on their look's own ground. (The pixels are
+        RGBA, cairo takes them for BGRA: red and blue change places, twice.)"""
+        width, height = self.now["width"], self.now["height"]
+        picture = cairo.ImageSurface(cairo.FORMAT_RGB24, width, height)
+        draw = cairo.Context(picture)
+        ground = bytes.fromhex(atrium_theme.color("#0a0a0a")[1:])
+        draw.set_source_rgb(*(part / 255 for part in reversed(ground)))
+        draw.paint()
+        draw.set_source_surface(cairo.ImageSurface.create_for_data(
+            self.pixels, cairo.FORMAT_ARGB32, width, height, width * 4))
+        draw.paint()
+        if self.pointer and self.now["pointer"]:
+            draw.arc(*self.now["pointer"], 7, 0, 7)
+            draw.set_source_rgb(1, 1, 1)
+            draw.fill_preserve()
+            draw.set_source_rgb(0, 0, 0)
+            draw.stroke()
+        picture.flush()
+        return width, height, bytes(picture.get_data())
+
+    def __call__(self, stream):
+        while self.now and not stream.over:
+            stream.show(*self._draw(), "RGBx")
+            self.now = self._ask("next")
+        stream.end()
+
+
+def focused(stream):
+    """The window with the keyboard, and the next one when that has it. While a box has it, the
+    last picture stays."""
+    while not stream.over:
+        there = one_window.focused()
+        if there and one_window.may_show(there):
+            try:
+                window = Window(there["id"], menus=True)
+                window.socket.settimeout(0.2)
+                while window.now and not stream.over:
+                    stream.show(*window._draw(), "RGBx")
+                    window.socket.sendall(b"next")
+                    while (one_window.focused() or there)["id"] == there["id"]:
+                        try:
+                            window.now = window._answer()
+                            break
+                        except TimeoutError:
+                            pass
+                    else:
+                        break
+            except OSError:
+                pass  # it is gone
+        time.sleep(0.1)
+
+
+def node_number(name):
+    for _ in range(40):
+        try:
+            dump = json.loads(subprocess.run(["pw-dump"], capture_output=True, timeout=4).stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            dump = []
+        for thing in dump:
+            if ((thing.get("info") or {}).get("props") or {}).get("node.name") == name:
+                return thing["id"]
+        time.sleep(0.05)
+    return None
+
+
+def fit(size, width=1920, height=1200):
+    """At most this large, in the same shape."""
+    scale = min(1, width / size[0], height / size[1])
+    return tuple(max(2, round(n * scale / 2) * 2) for n in size)
+
+
+def title(wid):
+    return next((w["title"] or w["app_id"] for w in windows() if w["id"] == wid), "A window")
+
+
+def share(what, who, pointer=""):
+    name = f"atrium-share-{os.getpid()}"
+    source = {"view": view, "focused": focused}.get(what) or Window(int(what), pointer == "2")
+    size = {"view": VIEW, "focused": one_window.SIZE}.get(what) or fit(source.size)
+    stream = Stream(source, size, "pipewiresink mode=provide sync=false use-bufferpool=false "
+                    "client-name=Atrium "
+                    f"stream-properties=\"props,node.name={name},"
+                    "media.class=Stream/Output/Video,media.role=Screen\"")
+    if what == "view":
+        stream.hide_secrets()
+    if what in ("view", "focused"):
+        stream.show(*VIEW, b"\x0a\x0a\x0a\x00" * (VIEW[0] * VIEW[1]))
+
+    def tell():
+        node = node_number(name)
+        if node is None:
+            stream.end("PipeWire didn't take the pictures")
+        else:
+            print(json.dumps({"node": node, "size": size}), flush=True)
+    threading.Thread(target=tell, daemon=True).start()
+    if what in ("view", "focused"):
+        return stream.run("share" if what == "view" else "remote", "What you see", who)
+    return stream.run("share", title(int(what)), who, int(what))
+
+
+def record(path, wid, area):
+    source = Window(wid)
+    x, y, width, height = area or (0, 0, *source.size)
+    size = fit((width, height), 2560, 1600)
+    rate = size[0] * size[1] * 8  # bits a second: 7 million for 1280 by 720
+    stream = Stream(source, size, "videorate ! video/x-raw,framerate=30/1 ! videoconvert ! "
+                    f"vp8enc deadline=1 cpu-used=6 threads=8 target-bitrate={rate} "
+                    "keyframe-max-dist=60 ! queue ! mux. "
+                    # what the PC plays, never the microphone
+                    "pulsesrc device=@DEFAULT_MONITOR@ ! audioconvert ! audioresample ! "
+                    "audio/x-raw,channels=2 ! opusenc ! queue ! mux. "
+                    f"webmmux name=mux ! filesink name=file location=\"{path}\"",
+                    (x, y, width, height))
+    return stream.run("record", title(wid), window=wid)
+
+
+def main(argv):
+    if len(argv) < 3 or argv[0] not in ("share", "record"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 1
+    Gst.init(None)
+    try:
+        if argv[0] == "share":
+            return share(*argv[1:4])
+        if argv[2] != "view":
+            return record(argv[1], int(argv[2]), [int(n) for n in argv[3:]])
+    except OSError as error:
+        print(f"No picture of that window: {error}", file=sys.stderr)
+        return 1
+    if adb("get-state") != "device":
+        print("The headset isn't connected", file=sys.stderr)
+        return 1
+    return HeadsetFilm(argv[1]).run("record", "What you see")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

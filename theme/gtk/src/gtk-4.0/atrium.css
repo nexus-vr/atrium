@@ -1,0 +1,142 @@
+/* The Atrium kit: every control of every GTK 4 app (rules: fork/design/ui/GUIDE.md).
+   Flat plates, thin lines, dots. A solid line is the edge of a thing; dots divide,
+   or show what is still empty. Pastels mean something is on; ink is for the one
+   button you most likely want. No glass, no shadows. */
+:root {
+  --sky: #7dd3fc; --mint: #86efac; --amber: #fcd34d; --rose: #fda4af; --lilac: #c4b5fd;
+  --on-pastel: #1a1816;
+  /* of the text's colour, so they are right on any plate, in both looks */
+  --fill: color-mix(in srgb, currentColor 6%, transparent);
+  --fill-hover: color-mix(in srgb, currentColor 10%, transparent);
+  --fill-press: color-mix(in srgb, currentColor 17%, transparent);
+  --line: color-mix(in srgb, currentColor 17%, transparent);
+  --line-strong: color-mix(in srgb, currentColor 48%, transparent);
+  --dot: color-mix(in srgb, currentColor 42%, transparent);
+  /* --line-strong for what has round ends. Those meet halfway up and GTK draws that
+     spot twice, so a see-through line shows a dark tick there: this one is solid */
+  --line-round: color-mix(in srgb, currentColor 48%, @window_bg_color);
+  /* corners: what lies inside has the outer corner less the gap */
+  --window-radius: 18px;
+  --quick: 120ms; --move: 200ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+popover > contents, window.panel, .raised {
+  --line-round: color-mix(in srgb, currentColor 48%, @popover_bg_color);
+}
+/*@contrast :root { --line: color-mix(in srgb, currentColor 65%, transparent);
+  --line-strong: currentColor; --dot: color-mix(in srgb, currentColor 80%, transparent); }
+:root, popover > contents, window.panel, .raised { --line-round: currentColor; } @*/
+
+/* buttons */
+button, button.text-button, button.image-button {
+  border-radius: 10px; font-weight: 500; outline-offset: 1px;
+  transition: background-color var(--quick) var(--ease), border-color var(--quick) var(--ease),
+    color var(--quick) var(--ease), box-shadow var(--quick) var(--ease), opacity var(--quick) var(--ease);
+}
+button.circular, button.pill { border-radius: 9999px; }
+/* a header can have a colour of its own (Terminal's has): what lies on it goes with its text */
+headerbar button { color: inherit; }
+headerbar button:hover { background-color: var(--fill-hover); }
+button.suggested-action, button.default, button.destructive-action { font-weight: 600; }
+dropdown > button { border-radius: 10px; background-color: var(--fill); box-shadow: inset 0 0 0 1px var(--line); }
+dropdown > button:hover { background-color: var(--fill-hover); }
+*:focus-visible { outline-color: var(--line-strong); }
+
+/* menus and popovers: they rise a little as they appear */
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+popover > contents { border-radius: 18px; padding: 6px; box-shadow: none; animation: rise var(--move) var(--ease); }
+popover.roomy > contents { border-radius: 24px; }
+popover > arrow { box-shadow: none; }
+popover.menu > contents { padding: 0; }
+popover.menu modelbutton, popover listview > row, popover list > row, dropdown popover listview > row {
+  border-radius: 12px; min-height: 34px; font-weight: 400;
+  transition: background-color var(--quick) var(--ease);
+}
+popover > contents modelbutton:hover, popover > contents row:hover,
+popover.menu modelbutton:selected { background-color: var(--fill-hover); }
+tooltip, tooltip.background { border-radius: 10px; box-shadow: none; padding: 4px 6px; }
+/* (inside a window, where ".background .background" above would leave it without a plate) */
+.background tooltip.background { background-color: #1d1d1d; border: 1px solid #525252; color: #fafafa; }
+
+/* dividers: a row of dots */
+separator, separator.horizontal {
+  background-color: transparent; min-height: 3px;
+  background-image: radial-gradient(circle, var(--dot) 0.8px, transparent 1.25px);
+  background-size: 6px 3px; background-position: center;
+}
+separator.vertical { min-height: 0; min-width: 3px; background-size: 3px 6px; }
+separator.spacer, paned > separator { background-image: none; }
+
+/* switches: a small dot when off; a big one on sky when on */
+switch {
+  border-radius: 9999px; min-width: 44px; min-height: 24px; padding: 2px;
+  background-color: var(--fill); box-shadow: inset 0 0 0 1.5px var(--line-round); outline-offset: 2px;
+  transition: background-color var(--move) var(--ease), box-shadow var(--move) var(--ease);
+}
+switch:hover { background-color: var(--fill-hover); }
+switch > slider {
+  border-radius: 9999px; min-width: 20px; min-height: 20px; box-shadow: none; border: none;
+  background-color: #a3a3a3; transform: scale(0.6);
+  transition: transform var(--move) var(--ease), background-color var(--move) var(--ease);
+}
+switch:checked { background-color: var(--sky);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--on-pastel) 55%, var(--sky)); }
+switch:checked:hover { background-color: color-mix(in srgb, var(--sky) 88%, white); }
+switch:checked > slider { background-color: var(--on-pastel); transform: scale(0.84); }
+switch > image { color: transparent; }
+
+/* sliders: what is set is solid, what is left is dots */
+scale > trough {
+  background-color: transparent; border: none; border-radius: 9999px; box-shadow: none;
+}
+scale.horizontal > trough {
+  min-height: 6px;
+  background-image: radial-gradient(circle, var(--dot) 1.4px, transparent 1.9px);
+  background-size: 9px 6px; background-position: right center;
+}
+scale.vertical > trough {
+  min-width: 6px;
+  background-image: radial-gradient(circle, var(--dot) 1.4px, transparent 1.9px);
+  background-size: 6px 9px; background-position: center top;
+}
+scale > trough > highlight { background-color: #a3a3a3; border: none; border-radius: 9999px; }
+scale > trough > slider {
+  min-width: 18px; min-height: 18px; margin: -8px; border-radius: 9999px; box-shadow: none;
+  background-color: #1d1d1d; border: 2px solid #d4d4d4;
+  transition: background-color var(--quick) var(--ease);
+}
+scale > trough > slider:hover, scale > trough > slider:active { background-color: var(--sky); }
+
+/* ticks */
+check, radio {
+  box-shadow: inset 0 0 0 1.5px var(--line-strong); background-color: transparent;
+  transition: background-color var(--quick) var(--ease), box-shadow var(--quick) var(--ease);
+}
+check { border-radius: 6px; }
+radio { box-shadow: inset 0 0 0 1.5px var(--line-round); }
+check:checked, radio:checked, check:indeterminate, radio:indeterminate {
+  background-color: var(--sky); color: var(--on-pastel);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--on-pastel) 55%, var(--sky)); }
+
+/* text boxes */
+entry, spinbutton, .linked > entry, searchbar entry {
+  border-radius: 10px; background-color: var(--fill); box-shadow: inset 0 0 0 1px var(--line);
+  transition: box-shadow var(--quick) var(--ease), background-color var(--quick) var(--ease);
+}
+entry:focus-within, spinbutton:focus-within { box-shadow: inset 0 0 0 1.5px var(--line-strong); outline: none; }
+.linked:not(.vertical) > entry:not(:first-child), .linked:not(.vertical) > button:not(:first-child) {
+  border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.linked:not(.vertical) > entry:not(:last-child), .linked:not(.vertical) > button:not(:last-child) {
+  border-top-right-radius: 0; border-bottom-right-radius: 0; }
+
+/* cards and rows */
+.card, list.boxed-list, list.content { border-radius: 14px; }
+.navigation-sidebar > row, listview.navigation-sidebar > row { border-radius: 10px; }
+progressbar > trough { border-radius: 9999px; background-color: var(--fill-hover); }
+progressbar > trough > progress { border-radius: 9999px; background-color: var(--sky); }
+levelbar > trough > block { border-radius: 9999px; }
+
+/* chosen text */
+selection, entry selection, textview text selection, label selection {
+  background-color: var(--sky); color: var(--on-pastel); }
+dialog.background sheet, sheet { border-radius: 20px; }

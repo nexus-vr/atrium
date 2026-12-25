@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+  if command -v udevadm >/dev/null && [ -d /run/udev ]; then
+    udevadm control --reload || true
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=2833 || true
+  fi
+  echo "Atrium is installed. Next: run  atrium-setup  (or open Set up Atrium)."
+fi

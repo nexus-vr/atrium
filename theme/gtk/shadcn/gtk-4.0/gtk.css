@@ -1,0 +1,12 @@
+/* libadwaita's stylesheet (copied from libadwaita 1.9) as the base for every
+   GTK 4 app: it is built on CSS variables, which vars.css sets to shadcn's
+   neutral dark palette. Without a base, GTK 4 windows get no background and
+   show whatever is behind them in the headset. */
+@import url("adwaita-base.css");
+@import url("../colors.css");
+@import url("vars.css");
+@import url("../shadcn.css");
+/* Atrium's own controls */
+@import url("atrium.css");
+/* the Appearance menu's see-through setting (~/.config/zen-desktop/see-through.css) */
+@import url("../see-through.css");

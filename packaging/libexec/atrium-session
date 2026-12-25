@@ -1,0 +1,54 @@
+#!/bin/sh
+# Atrium's login session: prepares the user's settings, then runs the desktop.
+A=/opt/atrium
+STATE="$HOME/.local/state/zen"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/zen-desktop"
+mkdir -p "$STATE" "$CONFIG/hooks"
+[ -f "$STATE/zen.log" ] && mv "$STATE/zen.log" "$STATE/zen.prev.log"
+
+# What the desktop calls on login, on shortcuts and on the lock. A file the
+# user put there is left alone.
+for hook in "$A"/zen-home/hooks/*; do
+  [ -f "$hook" ] || continue
+  mine="$CONFIG/hooks/${hook##*/}"
+  [ -e "$mine" ] || ln -sfn "$hook" "$mine"
+done
+[ -e "$CONFIG/config.toml" ] || cp "$A/share/atrium/config.toml" "$CONFIG/config.toml"
+# The first time, the look and the room go with your light or dark setting.
+if [ ! -e "$CONFIG/theme" ]; then
+  case "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" in
+    *prefer-dark*) look=vanta ;;
+    *) look=chalk ;;
+  esac
+  echo $look > "$CONFIG/theme"
+  [ -e "$CONFIG/environment" ] || echo $look > "$CONFIG/environment"
+fi
+
+export ZEN_HOME_DIR=$A/zen-home
+export LD_LIBRARY_PATH="$A/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$A/bin:$HOME/.local/bin:$PATH"
+export XDG_DATA_DIRS="$HOME/.local/share/atrium/share:$A/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export WLR_NO_HARDWARE_CURSORS=1 MOZ_ENABLE_WAYLAND=1 QT_QPA_PLATFORM="wayland;xcb"
+export XDG_CURRENT_DESKTOP=zen XDG_SESSION_TYPE=wayland
+export GTK_THEME=shadcn
+if [ "$(cat "$CONFIG/theme" 2>/dev/null)" = chalk ]; then
+  export ADW_DEBUG_COLOR_SCHEME=prefer-light
+else
+  export ADW_DEBUG_COLOR_SCHEME=prefer-dark
+fi
+"$A/zen-home/look/zen-theme" apply >/dev/null 2>&1
+# apps share their contents with the assistant only if they are asked to
+export ACCESSIBILITY_ENABLED=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+
+# Atrium's folder icons while it runs; the previous icons come back after.
+SAVED="$STATE/icon-theme.saved"
+icons=$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null)
+[ -n "$icons" ] && [ "$icons" != "'shadcn'" ] && echo "$icons" > "$SAVED"
+gsettings set org.gnome.desktop.interface icon-theme shadcn 2>/dev/null
+back() {
+  [ -s "$SAVED" ] && gsettings set org.gnome.desktop.interface icon-theme "$(tr -d "'" < "$SAVED")" 2>/dev/null
+}
+trap back EXIT
+trap 'exit 1' HUP INT TERM
+
+"$A/bin/zen-desktop" > "$STATE/zen.log" 2>&1

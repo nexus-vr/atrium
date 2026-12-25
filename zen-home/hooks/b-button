@@ -1,0 +1,12 @@
+#!/bin/sh
+# Zen runs this for B on the right controller. Held ("hold"), and for a bare
+# hand's thumb and little finger, it is Escape. A short press sends what was
+# said to Hermes if its panel is open; otherwise it presses Enter in the
+# focused window (e.g. to send what you just dictated).
+TYPE="${ZEN_HOME_DIR:-/opt/atrium/zen-home}/zen-type/zen-type"
+[ "$1" = hold ] && exec "$TYPE" --key Escape
+STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-hermes.state"
+if [ "$(cat "$STATE" 2>/dev/null)" = ready ]; then
+  exec gapplication action dev.atrium.Atrium submit
+fi
+exec "$TYPE" --key Return

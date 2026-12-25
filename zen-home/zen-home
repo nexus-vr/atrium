@@ -1,0 +1,736 @@
+#!/usr/bin/python3
+"""Home: the app launcher for the Zen spatial desktop.
+
+Every installed app, in folders and in your own order, and one search box
+for apps, commands, results of other apps, files, the store and the web. It
+runs in the background and is shown or hidden by the `toggle` action (the
+Windows key or the X button, through Zen's home-toggle hook). Zen recognizes
+it by its app id and, in VR, shows it right in front of the user while other
+windows move back.
+
+    zen-home            start and show
+    zen-home --hidden   start in the background
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+# GTK asks the desktop "portal" service for settings at startup. Outside
+# GNOME that service can hang for 25 s, and the launcher must open instantly.
+os.environ["GDK_DEBUG"] = ",".join(
+    filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GioUnix", "2.0")
+from gi.repository import Gdk, Gio, GioUnix, GLib, Gtk  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [os.path.join(HERE, "zen-open"), os.path.join(HERE, "look")]
+import app_menu  # noqa: E402
+import apps  # noqa: E402
+import atrium_theme  # noqa: E402
+import places  # noqa: E402
+import search  # noqa: E402
+
+HERMES = os.path.join(HERE, "hermes", "zen-hermes")
+APP_ID = "dev.atrium.Home"
+GNOME_USAGE = os.path.expanduser("~/.local/share/gnome-shell/application_state")
+WIDTH, HEIGHT = 1040, 700
+ICON_SIZE = 72
+RECENT_COUNT = 7
+EDGE = 0.3          # this part of a tile, left and right: a drop goes beside it, not into it
+STILL = 24          # pixels a hand may move while it presses: more than that drags
+
+CSS = """
+/* a command menu over a faint dot grid */
+* { font-family: "Geist", sans-serif; }
+window.home { background: transparent; }
+.home-panel {
+  background-color: #0a0a0a;
+  background-image: radial-gradient(circle, #1c1c1c 1.1px, transparent 1.6px);
+  background-size: 18px 18px;
+  border-radius: 24px;
+  border: 1.5px solid #525252;
+}
+.home-panel { animation: rise var(--move) var(--ease); }
+.home-header {
+  padding: 14px 18px;
+  border-bottom: 1px dotted #737373;
+  background-color: #0a0a0a;
+  border-radius: 22px 22px 0 0;
+}
+.home-title { color: #a3a3a3; font-size: 14px; font-weight: 500; padding: 14px 22px 2px 22px; }
+.home-search {
+  min-height: 40px; font-size: 17px; padding: 0 4px; background: transparent; color: #fafafa;
+  border: none; box-shadow: none; outline: none;
+}
+.home-search image { color: #737373; }
+.home-scroll { padding: 6px 14px 10px 14px; }
+.home-grid { background: transparent; }
+.home-grid flowboxchild { padding: 0; border-radius: 16px; outline: none; }
+.home-app {
+  background: transparent; border: 1px solid transparent; box-shadow: none; border-radius: 16px;
+  padding: 12px 4px 10px 4px; font-weight: 500;
+}
+.home-app:hover, .home-app.first { background-color: var(--fill-hover); }
+/* chosen with the arrow keys */
+.home-app:focus-visible, .home-row:focus-visible, .home-ask:focus-visible {
+  background-color: var(--fill-hover); border-color: #a3a3a3; outline: none;
+}
+.home-app label { color: #fafafa; font-size: 14px; }
+.home-app.dragged { opacity: 0.35; }
+window.home:drop(active) { box-shadow: none; }
+.home-app.into { background-color: var(--fill-hover); border: 1px dotted #fafafa; }
+.home-app.before { box-shadow: -4px 0 0 0 #fafafa; border-radius: 0 16px 16px 0; }
+.home-app.after { box-shadow: 4px 0 0 0 #fafafa; border-radius: 16px 0 0 16px; }
+.home-folder { background-color: var(--fill-hover); border-radius: 18px; padding: 8px; }
+.folder-bar { margin: 8px 18px 0 14px; padding: 4px; border: 1px solid transparent; border-radius: 14px; }
+.folder-bar.into { background-color: var(--fill-hover); border: 1px dotted #fafafa; }
+.folder-back { background: var(--fill); border: none; border-radius: 9999px; box-shadow: none;
+  color: #fafafa; min-height: 36px; min-width: 44px; padding: 0; }
+.folder-back:hover { background-color: var(--fill-press); }
+.folder-bar editablelabel { color: #fafafa; font-size: 17px; font-weight: 600; padding: 4px 8px; }
+.folder-bar .home-hint { padding: 0 8px; }
+.qs-sep { margin: 7px 6px; }
+.home-ask { margin: 12px 18px 0 18px; padding: 10px 14px; background-color: var(--fill);
+  border: 1px solid transparent; border-radius: 14px; box-shadow: none; }
+.home-ask:hover, .home-ask.first { background-color: var(--fill-hover); }
+.home-ask label { color: #fafafa; font-size: 15px; }
+.home-ask .home-ask-icon { color: #a3a3a3; }
+.home-section { color: #a3a3a3; font-size: 14px; font-weight: 500; background: transparent; border: none;
+  box-shadow: none; padding: 4px 10px; margin-top: 8px; border-radius: 10px; }
+button.home-section:hover { color: #fafafa; background-color: var(--fill); }
+.home-row { padding: 6px 10px; min-height: 28px; background-color: transparent;
+  border: 1px solid transparent; border-radius: 12px; box-shadow: none; }
+.home-row:hover, .home-row.first { background-color: var(--fill-hover); }
+.home-row .name { color: #fafafa; font-size: 15px; }
+.home-row .detail { color: #a3a3a3; font-size: 14px; margin-left: 6px; }
+.home-footer { padding: 10px 18px; border-top: 1px dotted #737373; background-color: #0a0a0a;
+  border-radius: 0 0 22px 22px; }
+.home-hint { color: #a3a3a3; font-size: 13px; }
+"""
+
+
+def recent_app_ids():
+    """Apps opened in Zen, newest first, then the ones you used on the normal
+    Ubuntu desktop (its own usage record)."""
+    usage = apps.usage()
+    hidden = usage.pop("_hidden", [])
+    ids = sorted(usage, key=lambda i: -usage[i][1])
+    try:
+        with open(GNOME_USAGE) as file:
+            found = re.findall(r'<application id="([^"]+)"[^>]*last-seen="(\d+)"', file.read())
+        ids += [i for i, _seen in sorted(found, key=lambda f: -int(f[1])) if i not in ids]
+    except OSError:
+        pass
+    return [i for i in ids if i not in hidden]
+
+
+def hide_from_recent(app_id):
+    usage = apps.usage()
+    usage.pop(app_id, None)
+    usage["_hidden"] = sorted({*usage.get("_hidden", []), app_id})
+    apps.write(apps.USAGE_FILE, usage)
+
+
+def windows_of(app_id):
+    """The numbers of an app's open windows, the last used first."""
+    try:
+        with open(os.path.join(apps.RUNTIME, "zen-windows.json")) as file:
+            there = json.load(file)
+    except (OSError, ValueError):
+        return []
+    mine = [w for w in there if w.get("kind", "app") == "app"
+            and (found := apps.of_window(w.get("app_id") or "")) and found.get_id() == app_id]
+    return [w["id"] for w in sorted(mine, key=lambda w: -w.get("focused_at", 0))]
+
+
+def focus_window(number):
+    try:
+        fd = os.open(os.path.join(apps.RUNTIME, "zen-control"), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    os.write(fd, f"focus {number}\n".encode())
+    os.close(fd)
+
+
+class Tile(Gtk.Button):
+    """An app (key: its id) or a folder (its id and the apps in it)."""
+
+    def __init__(self, home, key, info=None):
+        super().__init__()
+        self.key, self.info = key, info
+        self.add_css_class("home-app")
+        self.picture = Gtk.CenterBox(halign=Gtk.Align.CENTER)
+        self.picture.set_size_request(ICON_SIZE, ICON_SIZE)
+        self.label = Gtk.Label(max_width_chars=12, ellipsize=3, justify=Gtk.Justification.CENTER,
+                               wrap=True, wrap_mode=2, lines=2)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.append(self.picture)
+        box.append(self.label)
+        self.set_child(box)
+        if info:
+            name = info.get_display_name() or ""
+            self.label.set_label(name)
+            self.set_tooltip_text("\n".join(filter(None, (
+                name if len(name) > 22 else "", info.get_description()))) or None)  # (what is cut off)
+            self.picture.set_center_widget(self._icon(info, ICON_SIZE))
+        self.connect("clicked", lambda *_: home.open(self))
+        for number, run in ((2, lambda x, y: info and home.new_window(info)),
+                            (3, lambda x, y: home.menu(self, x, y))):
+            click = Gtk.GestureClick(button=number)
+            click.connect("pressed", lambda _g, _n, x, y, r=run: r(x, y))
+            self.add_controller(click)
+        drag = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        drag.connect("prepare", lambda _s, x, y: Gdk.ContentProvider.new_for_value(key))
+        drag.connect("drag-begin", lambda s, _d: (
+            self.add_css_class("dragged"),
+            s.set_icon(Gtk.WidgetPaintable(widget=self.picture), ICON_SIZE // 2, ICON_SIZE // 2)))
+        drag.connect("drag-end", lambda *_: (self.remove_css_class("dragged"), home.mark(None)))
+        self.add_controller(drag)
+
+    @staticmethod
+    def _icon(info, size):
+        return Gtk.Image(gicon=info.get_icon() or Gio.ThemedIcon.new("application-x-executable"),
+                         pixel_size=size)
+
+    def show_folder(self, name, infos):
+        self.label.set_label(name)
+        self.set_tooltip_text(", ".join(i.get_display_name() for i in infos))
+        grid = Gtk.Grid(row_spacing=4, column_spacing=4)
+        grid.add_css_class("home-folder")
+        for i, info in enumerate(infos[:4]):
+            grid.attach(self._icon(info, 26), i % 2, i // 2, 1, 1)
+        for i in range(len(infos), 4):
+            grid.attach(Gtk.Box(width_request=26, height_request=26), i % 2, i // 2, 1, 1)
+        self.picture.set_center_widget(grid)
+
+
+class HomeWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Home")
+        self.set_default_size(WIDTH, HEIGHT)
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.add_css_class("home")
+        # closing (e.g. by the desktop) only hides it: it opens again instantly
+        self.connect("close-request", lambda *_: self.dismiss() or True)
+        self.infos, self.tiles, self.folder, self.ranks = {}, {}, None, None
+        self.marked, self.aimed, self.scrolling = None, None, 0
+        self.sections, self.first = [], None    # what was found; what Enter does
+        self.waiting, self.entered = False, False   # for that; Enter was pressed already
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        panel.add_css_class("home-panel")
+        header = Gtk.Box(spacing=10)
+        header.add_css_class("home-header")
+        self.search = Gtk.SearchEntry(placeholder_text="Search, or ask Atrium…", hexpand=True,
+                                      search_delay=0)
+        self.search.add_css_class("home-search")
+        self.search.connect("search-changed", lambda *_: self._searched())
+        self.search.connect("activate", lambda *_: self._enter())
+        header.append(self.search)
+        panel.append(header)
+
+        # a sentence, or something nobody knows: Atrium takes it
+        self.ask_label = Gtk.Label(xalign=0, ellipsize=3, hexpand=True)
+        ask_icon = Gtk.Label(label="✦")
+        ask_icon.add_css_class("home-ask-icon")
+        ask_box = Gtk.Box(spacing=10)
+        ask_box.append(ask_icon)
+        ask_box.append(self.ask_label)
+        self.ask_row = Gtk.Button(child=ask_box, visible=False)
+        self.ask_row.add_css_class("home-ask")
+        self.ask_row.connect("clicked", lambda *_: self.ask(self.text()))
+        panel.append(self.ask_row)
+
+        # the apps you opened last, above all of them
+        self.recent_title = self._title("Recent")
+        panel.append(self.recent_title)
+        self.recent = self._grid()
+        self.recent.set_min_children_per_line(RECENT_COUNT)
+        panel.append(self.recent)
+
+        # a folder's name, when one is open
+        self.folder_bar = Gtk.Box(spacing=8, visible=False)
+        self.folder_bar.add_css_class("folder-bar")
+        back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="All apps")
+        back.add_css_class("folder-back")
+        back.connect("clicked", lambda *_: self.show_folder(None))
+        self.folder_bar.append(back)
+        self.folder_name = Gtk.EditableLabel(tooltip_text="Rename", hexpand=True)
+        self.folder_name.connect("notify::editing", self._renamed)
+        self.folder_bar.append(self.folder_name)
+        hint = Gtk.Label(label="Drop an app here to take it out")
+        hint.add_css_class("home-hint")
+        self.folder_bar.append(hint)
+        panel.append(self.folder_bar)
+        self.title = self._title("Applications")
+        panel.append(self.title)
+
+        self.grid = self._grid()
+        self.grid.set_min_children_per_line(6)
+        self.grid.set_row_spacing(6)
+        self.grid.set_filter_func(lambda cell: self._shows(cell.get_child().key))
+        self.grid.set_sort_func(lambda a, b: self._rank(a) - self._rank(b))
+        self.results = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        inside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        inside.append(self.grid)
+        inside.append(self.results)
+        self.scroller = Gtk.ScrolledWindow(child=inside, vexpand=True,
+                                           hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroller.add_css_class("home-scroll")
+        panel.append(self.scroller)
+
+        footer = Gtk.Box(spacing=6)
+        footer.add_css_class("home-footer")
+        for chip, what in (("↵", "Open"), ("stick press", "Menu"), ("hold and move", "Sort, folders"),
+                           ("esc", "Back")):
+            for text, css in ((chip, "kbd"), (what, "home-hint")):
+                label = Gtk.Label(label=text, margin_end=12 if css == "home-hint" else 0)
+                label.add_css_class(css)
+                footer.append(label)
+        panel.append(footer)
+        self.set_child(panel)
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key_pressed)  # before the search box
+        self.add_controller(keys)
+        drop = Gtk.DropTarget.new(str, Gdk.DragAction.MOVE)  # before the text boxes, too
+        drop.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        drop.connect("motion", self._aim)
+        drop.connect("leave", lambda *_: self.mark(None))
+        drop.connect("drop", self._dropped)
+        self.add_controller(drop)
+
+        self.finder = search.Search(self._show_sections, self._add_section)
+        self.places = places.Places(lambda: GLib.idle_add(lambda: self._arrange() and False))
+        self._installed()
+        self._monitor = Gio.AppInfoMonitor.get()
+        self._monitor.connect("changed", lambda *_: self._installed())
+
+    @staticmethod
+    def _title(text):
+        label = Gtk.Label(label=text, xalign=0)
+        label.add_css_class("home-title")
+        return label
+
+    @staticmethod
+    def _grid():
+        grid = Gtk.FlowBox(homogeneous=True, column_spacing=6, valign=Gtk.Align.START,
+                           max_children_per_line=7, selection_mode=Gtk.SelectionMode.NONE)
+        grid.add_css_class("home-grid")
+        return grid
+
+    # --- apps and folders ---------------------------------------------------------
+
+    @staticmethod
+    def _add(grid, tile):
+        grid.append(tile)
+        tile.get_parent().set_focusable(False)  # the tile takes the focus
+
+    def _installed(self):
+        """Apps came or went."""
+        self.infos = {info.get_id(): info for info in Gio.AppInfo.get_all()
+                      if info.get_id() and info.get_id() != APP_ID + ".desktop" and apps.shown(info)}
+        self.grid.remove_all()
+        self.tiles = {}
+        for app_id, info in self.infos.items():
+            self.tiles[app_id] = Tile(self, app_id, info)
+            self._add(self.grid, self.tiles[app_id])
+        self._arrange()
+        self._fill_recent()
+
+    def _arrange(self):
+        """Folders, or the order, have changed."""
+        self.places.sort(self.infos)
+        for key in [k for k, tile in self.tiles.items() if not tile.info]:
+            if key not in self.places.names:
+                self.grid.remove(self.tiles.pop(key).get_parent())
+        for key, name in self.places.names.items():
+            if key not in self.tiles:
+                self.tiles[key] = Tile(self, key)
+                self._add(self.grid, self.tiles[key])
+            self.tiles[key].show_folder(name, [self.infos[a] for a in self.places.inside[key]])
+        self.show_folder(self.folder if self.folder in self.places.names else None)
+
+    def show_folder(self, folder):
+        """Its apps, or None: all of them."""
+        self.folder = folder
+        if folder and not self.folder_name.get_editing():
+            self.folder_name.set_text(self.places.names[folder])
+        self._show()
+
+    def _renamed(self, label, _param):
+        name = label.get_text().strip()
+        if self.folder and not label.get_editing() and name \
+                and name != self.places.names[self.folder]:
+            self.places.rename(self.folder, name)
+
+    def _shows(self, key):
+        if self.ranks is not None:
+            return key in self.ranks
+        return self.places.folder_of.get(key) == self.folder
+
+    def _rank(self, cell):
+        key = cell.get_child().key
+        if self.ranks is not None:
+            return self.ranks.get(key, 0)
+        row = self.places.inside[self.folder] if self.folder else self.places.order
+        return row.index(key) if key in row else 0
+
+    def _show(self):
+        """What belongs on the page now."""
+        searching = self.ranks is not None
+        self.grid.invalidate_filter()
+        self.grid.invalidate_sort()
+        self.recent.set_visible(bool(self.recent.get_first_child()) and not searching
+                                and not self.folder)
+        self.recent_title.set_visible(self.recent.get_visible())
+        self.folder_bar.set_visible(bool(self.folder) and not searching)
+        self.title.set_visible(not self.folder_bar.get_visible() and (bool(self.ranks) or not searching))
+        self._choose()
+
+    def _fill_recent(self):
+        self.recent.remove_all()
+        for app_id in [i for i in recent_app_ids() if i in self.infos][:RECENT_COUNT]:
+            self._add(self.recent, Tile(self, app_id, self.infos[app_id]))
+        self._show()
+
+    # --- what tiles do --------------------------------------------------------------
+
+    def open(self, tile):
+        """As in GNOME: a running app comes to you, another one starts."""
+        if not tile.info:
+            self.show_folder(tile.key)
+            return
+        windows = windows_of(tile.key)
+        if windows:
+            focus_window(windows[0])
+        else:
+            app_menu.launch(tile.info)
+        self._started()
+
+    def new_window(self, info):
+        app_menu.new_window(info, bool(windows_of(info.get_id())))
+        self._started()
+
+    def _started(self):
+        self.dismiss()
+        GLib.idle_add(lambda: self._fill_recent() and False)
+
+    def menu(self, tile, x, y):
+        menu, info = app_menu.AppMenu(), tile.info
+        if not info:
+            menu.item("Open", lambda: self.show_folder(tile.key))
+            menu.item("Rename…", lambda: (self.show_folder(tile.key),
+                                          self.folder_name.start_editing()))
+        else:
+            name = info.get_display_name()
+            menu.app(info, bool(windows_of(tile.key)), self._started)
+            menu.item("Ask Atrium about it",
+                      lambda: self.ask(f"What can I do with {name}? Keep it short."))
+            menu.line()
+            if app_menu.PINS:
+                pinned = tile.key in app_menu.pinned()
+                menu.item("Unpin from the bar" if pinned else "Pin to the bar",
+                          lambda: (app_menu.unpin if pinned else app_menu.pin)(tile.key))
+            folder = self.places.folder_of.get(tile.key)
+            if folder:
+                menu.item(f"Take out of “{self.places.names[folder]}”",
+                          lambda: self.places.take_out(tile.key))
+            if tile.is_ancestor(self.recent):
+                menu.item("Remove from Recent", lambda: (
+                    hide_from_recent(tile.key), self._fill_recent()), "destructive")
+        menu.open_at(tile, x, y)
+
+    def ask(self, words):
+        """Atrium answers in its own window."""
+        subprocess.Popen([HERMES, "--ask", words], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        self.dismiss()
+
+    # --- sorting by hand ------------------------------------------------------------
+
+    def mark(self, widget, how=""):
+        """Shows where a drop would go."""
+        if self.marked:
+            for css in ("before", "into", "after"):
+                self.marked.remove_css_class(css)
+        self.marked, self.aimed = widget, how
+        if widget:
+            widget.add_css_class(how)
+        elif self.scrolling:
+            GLib.source_remove(self.scrolling)
+            self.scrolling = 0
+
+    def _aim(self, target, x, y):
+        under = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while under and under is not self.folder_bar and not isinstance(under, Tile):
+            under = under.get_parent()
+        _ok, spot = self.compute_point(self.scroller, _point(x, y))
+        if under is self.folder_bar:
+            self.mark(under, "into")
+        elif under and under.is_ancestor(self.grid) and self.ranks is None:
+            _ok, box = under.compute_bounds(self)
+            part = (x - box.get_x()) / box.get_width()
+            loose = self.folder or target.get_value() in self.places.names  # goes into nothing
+            self.mark(under, "before" if part < (0.5 if loose else EDGE) else
+                      "into" if part < 1 - EDGE and not loose else "after")
+        elif spot.y < 0 or self.ranks is not None:  # (found apps have no order of yours)
+            self.mark(None)
+        self.pull = 0 if spot.y < 0 or not self.marked else \
+            -12 if spot.y < 50 else 12 if spot.y > self.scroller.get_height() - 50 else 0
+        if self.pull and not self.scrolling:
+            self.scrolling = GLib.timeout_add(16, self._scroll)
+        return Gdk.DragAction.MOVE if self.marked else 0
+
+    def _scroll(self):
+        """While you hold something at the upper or lower edge."""
+        bar = self.scroller.get_vadjustment()
+        bar.set_value(bar.get_value() + self.pull)
+        if not self.pull:
+            self.scrolling = 0
+        return bool(self.pull)
+
+    def _dropped(self, _target, thing, _x, _y):
+        at, how = self.marked, self.aimed
+        self.mark(None)
+        if at is self.folder_bar:
+            if self.places.folder_of.get(thing) == self.folder:
+                self.places.take_out(thing)
+        elif at and (thing in self.infos or thing in self.places.names):
+            self.places.drop(thing, at.key, how)
+        return True
+
+    # --- search ---------------------------------------------------------------------
+
+    def text(self):
+        return self.search.get_text().strip()
+
+    def _searched(self):
+        text = self.text()
+        if text:
+            usage = apps.usage()
+            found = [i for group in GioUnix.DesktopAppInfo.search(text) for i in sorted(
+                group, key=lambda i: -usage.get(i, [0, 0])[0]) if i in self.infos]
+            self.ranks = {app_id: n for n, app_id in enumerate(found)}
+        else:
+            self.ranks = None
+            self._show_sections([])
+        self.waiting, self.entered = bool(text), False
+        self.finder.start(text)
+        self.scroller.get_vadjustment().set_value(0)
+        self._show()
+
+    def _show_sections(self, sections):
+        while child := self.results.get_first_child():
+            self.results.remove(child)
+        self.sections, self.waiting = [], False
+        for section in sections:
+            self._add_section(section)
+        self._choose()
+        if self.entered:
+            self._enter()
+
+    def _enter(self):
+        self.entered = self.waiting and not self.first
+        if self.first:
+            self.first.emit("clicked")
+
+    def _add_section(self, section):
+        if section.title:
+            head = Gtk.Button(label=section.title, halign=Gtk.Align.START,
+                              tooltip_text=f"Search in {section.title}") if section.more \
+                else Gtk.Label(label=section.title, xalign=0)
+            head.add_css_class("home-section")
+            if section.more:
+                head.connect("clicked", lambda *_: (section.more(), self.dismiss()))
+            self.results.append(head)
+        buttons = []
+        for row in section.rows:
+            box = Gtk.Box(spacing=10)
+            icon = Gtk.Image(pixel_size=20)
+            if isinstance(row.icon, Gdk.Paintable):
+                icon.set_from_paintable(row.icon)
+            else:
+                icon.set_from_gicon(row.icon or Gio.ThemedIcon.new("system-search-symbolic"))
+            box.append(icon)
+            for text, css in (row.name, "name"), (row.detail, "detail"):
+                label = Gtk.Label(label=text, ellipsize=3, xalign=0, hexpand=css == "detail")
+                label.add_css_class(css)
+                box.append(label)
+            button = Gtk.Button(child=box)
+            button.add_css_class("home-row")
+            button.connect("clicked", lambda _b, r=row: (r.run(), self.dismiss()))
+            self.results.append(button)
+            buttons.append(button)
+        self.sections.append((section, buttons))
+        self._choose()
+
+    def _choose(self):
+        """What Enter does, and shows it."""
+        text = self.text()
+        if self.first:
+            self.first.remove_css_class("first")
+        self.first = None
+        tile = self.tiles[min(self.ranks, key=self.ranks.get)] if self.ranks else None
+        rows = [] if self.waiting else [b for _section, buttons in self.sections for b in buttons]
+        command = len(rows) > 1 and not self.sections[0][0].title and rows[0]
+        known = tile or self.waiting or len(rows) > 1  # (the last row, the web, always is)
+        if text and (search.is_sentence(text) or not known):
+            self.first = self.ask_row
+        elif command and not (tile and any(
+                word.startswith(text.casefold())
+                for word in tile.info.get_display_name().casefold().split())):
+            self.first = command  # "lock" is that, not the Clocks
+        elif text:
+            self.first = tile or next(iter(rows), None)
+        self.ask_row.set_visible(self.first is self.ask_row)
+        self.ask_label.set_label(f"Ask Atrium: “{text}”")
+        if self.first:
+            self.first.add_css_class("first")
+
+    # --- keys -----------------------------------------------------------------------
+
+    def _on_key_pressed(self, _controller, key, _code, state):
+        focus = self.get_focus()
+        if self.folder_name.get_editing():
+            return False
+        if key == Gdk.KEY_Escape:
+            if self.text():
+                self.search.set_text("")
+            elif self.folder:
+                self.show_folder(None)
+            else:
+                self.dismiss()
+            return True
+        if isinstance(focus, Tile) and (key == Gdk.KEY_Menu or key == Gdk.KEY_F10
+                                        and state & Gdk.ModifierType.SHIFT_MASK):
+            self.menu(focus, focus.get_width() / 2, focus.get_height() / 2)
+            return True
+        in_search = focus is not None and focus.is_ancestor(self.search)
+        character = chr(Gdk.keyval_to_unicode(key) or 0)
+        if not in_search and character.isprintable() and character != " ":
+            # typing while on a tile goes on searching
+            self.search.grab_focus()
+            self.search.set_text(self.search.get_text() + character)
+            self.search.set_position(-1)
+            return True
+        # Down from the search box steps into the apps; the arrows then move
+        # between them and Enter opens one
+        arrows = {Gdk.KEY_Left: (-1, 0), Gdk.KEY_Right: (1, 0),
+                  Gdk.KEY_Up: (0, -1), Gdk.KEY_Down: (0, 1)}
+        if key == Gdk.KEY_Down and in_search:
+            spots = self._spots()
+            if spots:
+                spots[0][0].grab_focus()
+            return bool(spots)
+        if key in arrows and not in_search:
+            return self._move_focus(focus, *arrows[key])
+        return False
+
+    def _spots(self):
+        """[(tile or row in view, its middle)], in reading order."""
+        found = []
+        for grid in (self.recent, self.grid):
+            i = 0
+            while cell := grid.get_child_at_index(i):
+                i += 1
+                if cell.get_mapped() and cell.get_child_visible():
+                    found.append(cell.get_child())
+        found += [button for _section, buttons in self.sections for button in buttons]
+        spots = []
+        for widget in found:
+            ok, box = widget.compute_bounds(self)
+            if ok and widget.get_mapped():
+                spots.append((widget, box.get_x() + box.get_width() / 2,
+                              box.get_y() + box.get_height() / 2))
+        return spots
+
+    def _move_focus(self, focus, dx, dy):
+        spots = self._spots()
+        at = next((i for i, spot in enumerate(spots) if spot[0] is focus), None)
+        if at is None:
+            return False
+        _widget, x, y = spots[at]
+        if dx:
+            spots[max(0, min(len(spots) - 1, at + dx))][0].grab_focus()
+            return True
+        rows = [s for s in spots if (s[2] - y) * dy > 10]  # above or below
+        if rows:
+            near = min(rows, key=lambda s: abs(s[2] - y))[2]
+            min((s for s in rows if abs(s[2] - near) < 10),
+                key=lambda s: abs(s[1] - x))[0].grab_focus()
+        elif dy < 0:
+            self.search.grab_focus()  # up from the top row: back to searching
+        return True
+
+    # --- showing and hiding -----------------------------------------------------------
+
+    def summon(self, text=""):
+        self.show_folder(None)
+        self.search.set_text(text)
+        self.present()
+        self.search.grab_focus()
+        self.search.set_position(-1)
+
+    def dismiss(self):
+        self.set_visible(False)
+
+    def toggle(self):
+        if self.get_visible():
+            self.dismiss()
+        else:
+            self.summon()
+
+
+def _point(x, y):
+    gi.require_version("Graphene", "1.0")
+    from gi.repository import Graphene
+    return Graphene.Point().init(x, y)
+
+
+class HomeApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.window = None
+        for name, handler in (("toggle", lambda: self.window.toggle()),
+                              ("show", lambda: self.window.summon()),
+                              ("hide", lambda: self.window.dismiss())):
+            self._action(name, None, lambda _text, h=handler: h())
+        # opens with something typed already
+        self._action("search", GLib.VariantType("s"), lambda text: self.window.summon(text))
+
+    def _action(self, name, kind, handler):
+        action = Gio.SimpleAction.new(name, kind)
+        action.connect("activate", lambda _a, value: (
+            self._ensure_window(), handler(value and value.get_string())))
+        self.add_action(action)
+
+    def _ensure_window(self):
+        if self.window is None:
+            atrium_theme.use_css(CSS)  # Vanta or Chalk, live
+            Gtk.Settings.get_default().set_property("gtk-dnd-drag-threshold", STILL)
+            self.window = HomeWindow(self)
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()[1:]
+        self._ensure_window()
+        if "--hidden" in args:
+            self.hold()  # stay running with no window shown
+        elif "--toggle" in args:
+            self.window.toggle()
+        else:
+            self.window.summon()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(HomeApp().run(sys.argv))

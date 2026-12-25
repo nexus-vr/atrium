@@ -1,0 +1,110 @@
+#!/bin/bash
+# atrium-ai-setup: Atrium's optional AI parts, in your home folder. No sudo.
+set -e
+A=/opt/atrium
+D="$HOME/.local/share/atrium"
+usage() {
+  cat <<'U'
+atrium-setup does all of this for you. One part at a time:
+atrium-ai-setup voice       voice typing (Whisper) and an offline voice (Piper)
+atrium-ai-setup ocr         reading text in pictures (RapidOCR)
+atrium-ai-setup hermes      Hermes Agent, which the assistant runs on
+atrium-ai-setup assistant   the assistant itself (gets Hermes first if needed)
+atrium-ai-setup deepseek    a DeepSeek key, for the assistant
+atrium-ai-setup openai      an OpenAI key, for spoken replies and live calls
+atrium-ai-setup remove      removes voice and ocr again
+U
+}
+PATH="$HOME/.local/bin:$PATH"
+P="$HOME/.hermes/profiles/atrium"
+# the version Atrium was tested with (v1.0.8); an installed Hermes is left as it is
+HERMES=a6a705983d77be85fa50121eb5f7768f4f6c321d
+venv() {  # NAME: Python packages of a part, versions as tested
+  python3 -m venv "$D/$1"
+  "$D/$1/bin/pip" install --quiet --disable-pip-version-check -r "$A/share/atrium/requirements-$1.txt"
+}
+voice() {
+  [ -f "$D/voice/.done" ] && { echo "Voice typing: already there."; return 0; }
+  echo "Voice: downloading about 700 MB..."
+  mkdir -p "$D"
+  venv voice; venv tts
+  mkdir -p "$D/tts/voices"
+  ln -sfn . "$D/tts/.venv"   # where the voice service looks
+  base=https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alba/medium
+  for f in en_GB-alba-medium.onnx en_GB-alba-medium.onnx.json; do
+    curl -fL --progress-bar -o "$D/tts/voices/$f.part" "$base/$f" && mv "$D/tts/voices/$f.part" "$D/tts/voices/$f"
+  done
+  "$D/voice/bin/python" -c 'from faster_whisper import WhisperModel; WhisperModel("small.en", device="cpu", compute_type="int8")'
+  touch "$D/voice/.done"
+  echo "Voice typing is ready: hold A on the right controller and talk (after the next login)."
+}
+ocr() {
+  [ -f "$D/ocr/.done" ] && { echo "Reading text in pictures: already there."; return 0; }
+  echo "Reading text in pictures: downloading about 150 MB..."
+  mkdir -p "$D"; venv ocr
+  touch "$D/ocr/.done"
+  echo "Ready."
+}
+secret() {  # FILE PROMPT
+  local key
+  read -r -s -p "$2" key; echo
+  [ -n "$key" ] || { echo "Skipped."; return 1; }
+  mkdir -p "$(dirname "$1")"; (umask 077; printf '%s\n' "$key" > "$1"); chmod 600 "$1"
+}
+openai() {
+  [ -s "$HOME/.config/zen-desktop/openai-key" ] && echo "There is an OpenAI key already; a new one replaces it."
+  echo "Make one at https://platform.openai.com/api-keys"
+  if secret "$HOME/.config/zen-desktop/openai-key" "OpenAI key (hidden while you paste): "; then echo "Saved."; fi
+}
+KEY="$HOME/.config/zen-desktop/deepseek-key"   # until the assistant's profile is there
+deepseek() {
+  [ -f "$P/.env" ] && grep -q '^DEEPSEEK_API_KEY=.' "$P/.env" && echo "There is a DeepSeek key already; a new one replaces it."
+  echo "Make one at https://platform.deepseek.com/api_keys"
+  if secret "$KEY" "DeepSeek key (hidden while you paste): "; then give_key; echo "Saved."; fi
+}
+give_key() {  # hands a waiting key to the profile
+  [ -s "$KEY" ] && [ -d "$P" ] || return 0
+  touch "$P/.env"; chmod 600 "$P/.env"
+  sed -i '/^DEEPSEEK_API_KEY=/d' "$P/.env"
+  printf 'DEEPSEEK_API_KEY=%s\n' "$(cat "$KEY")" >> "$P/.env"
+  rm -f "$KEY"
+}
+hermes_agent() {
+  if command -v hermes >/dev/null; then echo "Hermes Agent: already there."; return 0; fi
+  echo "Hermes Agent: getting it from its makers, Nous Research..."
+  mkdir -p "$D"
+  curl -fsSL -o "$D/hermes-install.sh" "https://raw.githubusercontent.com/NousResearch/hermes-agent/$HERMES/scripts/install.sh"
+  bash "$D/hermes-install.sh" --commit "$HERMES" --non-interactive --skip-browser --skip-computer-use --no-gateway-service < /dev/null > "$D/hermes-install.log" 2>&1 &
+  local job=$!
+  while kill -0 "$job" 2>/dev/null; do  # it's silent for minutes: show that it moves
+    [ -t 1 ] && printf '\r  %s of about 2.9G ' "$(du -sh "$HOME/.hermes" 2>/dev/null | cut -f1)"
+    sleep 5
+  done
+  [ -t 1 ] && printf '\r%40s\r' ''
+  if ! wait "$job"; then
+    tail -n 15 "$D/hermes-install.log"
+    echo "Hermes Agent couldn't be installed. The whole story: $D/hermes-install.log"; return 1
+  fi
+  echo "Ready."
+}
+assistant() {
+  command -v hermes >/dev/null || hermes_agent
+  if [ -d "$P" ]; then
+    echo "The assistant: already there."
+  else
+    hermes profile create atrium --no-alias --description "Atrium, the assistant on the desktop" >/dev/null
+    cp "$A/share/atrium/hermes/SOUL.md" "$P/SOUL.md"
+    cp "$A/share/atrium/hermes/config.yaml" "$P/config.yaml"
+  fi
+  give_key
+  if grep -qs '^DEEPSEEK_API_KEY=.' "$P/.env"; then echo "The assistant is ready: press the orb above the bar."
+  else echo "The assistant still needs a DeepSeek key: atrium-setup keys"; fi
+}
+case "$1" in
+  voice|ocr|openai|assistant|deepseek) "$1" ;;
+  hermes) hermes_agent ;;
+  remove) rm -rf "$D/voice" "$D/tts" "$D/ocr"; echo "Removed. Your keys and Hermes are untouched." ;;
+  -h|--help|help) usage ;;
+  "") usage ;;
+  *) usage; exit 2 ;;
+esac

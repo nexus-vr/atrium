@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package zen.remote;
+
+import "common.proto";
+
+service RenderingUnitService
+{
+  rpc New(NewRenderingUnitRequest) returns (EmptyResponse);
+
+  rpc Delete(DeleteResourceRequest) returns (EmptyResponse);
+}
+
+message NewRenderingUnitRequest
+{
+  uint64 id = 1;
+  uint64 virtual_object_id = 2;
+}

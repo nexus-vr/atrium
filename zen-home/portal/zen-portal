@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+"""zen-portal: what apps ask the desktop for through xdg-desktop-portal, in
+Atrium: sharing the screen, screenshots, colours, the wallpaper, keys that reach
+them everywhere, running without a window, your pointer for another computer.
+D-Bus starts it when somebody asks (hooks/session.d/40-portal puts the file for
+that in place).
+"""
+import os
+import sys
+
+# its own windows must not ask the portal, which waits for this very program
+os.environ["GDK_DEBUG"] = ",".join(filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [HERE] + [os.path.join(os.path.dirname(HERE), d) for d in ("shell", "look", "session")]
+
+import common  # noqa: E402
+from common import Gio, Gtk  # noqa: E402
+
+NAME = "org.freedesktop.impl.portal.desktop.atrium"
+PATH = "/org/freedesktop/portal/desktop"
+
+
+class Portal(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.atrium.Share")
+        self.parts = []
+
+    def do_activate(self):
+        if self.parts:
+            return
+        self.hold()
+        import apps
+        import atrium_theme
+        import capture
+        import input_capture
+        import pictures
+        import share
+        import shortcuts
+        atrium_theme.use_css(common.CSS + capture.CSS + share.CSS + input_capture.CSS)
+        bus = self.get_dbus_connection()
+        self.parts = [part(bus, PATH, self) for part in (
+            share.ScreenCast, pictures.Screenshot, apps.Background, apps.Wallpaper,
+            shortcuts.GlobalShortcuts, input_capture.InputCapture)]
+        Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.NONE, None,
+                                       lambda *_: self.quit())
+
+
+if __name__ == "__main__":
+    sys.exit(Portal().run(sys.argv[:1]))

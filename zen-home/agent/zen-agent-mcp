@@ -1,0 +1,92 @@
+#!/usr/bin/python3
+"""zen-agent-mcp: the Zen agent API as Model Context Protocol tools (stdio).
+
+Add to an MCP client as the command `zen-agent-mcp` (server name "zen"). Every
+zen-agentd method becomes a tool of the same name (click, set_text, ...).
+"""
+
+import base64
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from zen_agent_client import Client  # noqa: E402
+from zen_agent_schema import tool_list  # noqa: E402
+
+INSTRUCTIONS = (
+    "Drive the Zen spatial Linux desktop. Start with `state` (windows and the "
+    "focused window's controls, each with a ref like e12). Act by ref with "
+    "click / set_text / toggle / select / menu / double_click; each action "
+    "reports what changed, so you rarely need to look again. Prefer shortcuts "
+    "(key), launch by name, and `do` to run several steps in one call. For web "
+    "pages use `browser` (go to a url, read page text, list links, switch tabs). Use "
+    "wait instead of sleeping. screenshot only when text isn't enough."
+)
+
+
+def image_content(path):
+    """The screenshot itself, so the model can look at it (not just a path)."""
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(
+        os.path.splitext(path)[1].lower())
+    try:
+        if mime and os.path.getsize(path) < 4_000_000:
+            with open(path, "rb") as f:
+                data = base64.b64encode(f.read()).decode()
+            return [{"type": "image", "data": data, "mimeType": mime}]
+    except OSError:
+        pass
+    return []
+
+
+def main():
+    client = Client()
+    out = sys.stdout
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        method, mid = message.get("method"), message.get("id")
+        if mid is None:
+            continue  # a notification
+        try:
+            if method == "initialize":
+                version = (message.get("params") or {}).get("protocolVersion", "2025-06-18")
+                result = {"protocolVersion": version,
+                          "capabilities": {"tools": {"listChanged": False}},
+                          "serverInfo": {"name": "zen-agent", "version": "1.0"},
+                          "instructions": INSTRUCTIONS}
+            elif method == "tools/list":
+                result = {"tools": tool_list(client)}
+            elif method == "tools/call":
+                params = message.get("params") or {}
+                name = params.get("name", "")
+                # older clients may still call zen_<method>
+                reply = client.call(name[4:] if name.startswith("zen_") else name,
+                                    params.get("arguments") or {})
+                text = reply.get("result") if reply.get("ok") else reply.get("error")
+                if not isinstance(text, str):
+                    text = json.dumps(text)
+                content = [{"type": "text", "text": text}]
+                if reply.get("ok") and name.endswith("screenshot"):
+                    content += image_content(text.split(" (")[0])
+                result = {"content": content, "isError": not reply.get("ok")}
+            elif method == "ping":
+                result = {}
+            else:
+                out.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32601, "message": f"unknown method {method}"}}) + "\n")
+                out.flush()
+                continue
+            out.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        except Exception as error:  # noqa: BLE001
+            out.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32000, "message": str(error)}}) + "\n")
+        out.flush()
+
+
+if __name__ == "__main__":
+    main()

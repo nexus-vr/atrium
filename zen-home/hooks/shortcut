@@ -1,0 +1,6 @@
+#!/bin/sh
+# Zen runs this for a keyboard shortcut or the window menu ($1: a word such as
+# run or volume-up): the desktop service (shell/zen-shell) does it.
+F="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-shell.fifo"
+[ -p "$F" ] && timeout 1 sh -c 'echo "$1" > "$2"' sh "$1" "$F"
+exit 0

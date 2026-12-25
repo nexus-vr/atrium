@@ -1,0 +1,194 @@
+#!/usr/bin/python3
+"""zen-agent-http: the Zen agent API over HTTP, for any AI tool that speaks
+plain HTTP or OpenAI-style function calling (no MCP needed).
+
+Listens on 127.0.0.1:7710 (ZEN_AGENT_HTTP_PORT to change). Every request needs
+the header
+
+    Authorization: Bearer <token>
+
+where the token is in $XDG_RUNTIME_DIR/zen-agent-http.token (readable only by
+you, new each login). Browsers are refused (any Origin header, or a Host that
+isn't this machine), so a web page can't drive your desktop.
+
+    GET  /                 what's here
+    GET  /tools            the methods as OpenAI function definitions
+    GET  /openapi.json     an OpenAPI 3.1 description
+    POST /call/<method>    JSON body = the arguments; answers
+                           {"ok": true, "result": "...", "ms": 12}
+                           (screenshot adds "image": base64 PNG)
+    POST /call             {"method": "...", "params": {...}} works too
+
+An optional X-Agent header names the AI (shown in the top bar with what it does).
+"""
+
+import base64
+import http.server
+import json
+import os
+import secrets
+import socketserver
+import sys
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from zen_agent_client import Client  # noqa: E402
+from zen_agent_schema import tool_list  # noqa: E402
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+TOKEN_FILE = os.path.join(RUNTIME_DIR, "zen-agent-http.token")
+PORT = int(os.environ.get("ZEN_AGENT_HTTP_PORT", "7710"))
+HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}", "127.0.0.1", "localhost"}
+MAX_BODY = 1_000_000
+
+local = threading.local()  # one daemon connection per request thread
+
+
+def client():
+    if getattr(local, "client", None) is None:
+        local.client = Client(by="")
+    return local.client
+
+
+def call(method, params, by):
+    # not retried: if the answer was lost, the action may already have happened
+    try:
+        connection = client()
+        connection.by = by
+        return connection.call(method, params)
+    except (OSError, ValueError) as error:
+        local.client = None
+        return {"ok": False, "error": f"lost the answer from zen-agentd ({error}); "
+                                      f"check before repeating"}
+
+
+def openai_tools():
+    return [{"type": "function", "function": {
+        "name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}}
+        for t in tool_list(client())]
+
+
+def openapi():
+    paths = {}
+    for t in tool_list(client()):
+        paths[f"/call/{t['name']}"] = {"post": {
+            "operationId": t["name"],
+            "summary": t["description"].split("\n")[0][:120],
+            "description": t["description"],
+            "requestBody": {"required": False, "content": {
+                "application/json": {"schema": t["inputSchema"]}}},
+            "responses": {"200": {"description": "the result", "content": {
+                "application/json": {"schema": {"$ref": "#/components/schemas/Reply"}}}}},
+        }}
+    return {
+        "openapi": "3.1.0",
+        "info": {"title": "Zen agent API", "version": "1.0", "description":
+                 "Drive the Zen spatial Linux desktop: read windows as text, act by ref, "
+                 "manage windows in space. Start with `state`."},
+        "servers": [{"url": f"http://127.0.0.1:{PORT}"}],
+        "security": [{"token": []}],
+        "components": {
+            "securitySchemes": {"token": {"type": "http", "scheme": "bearer"}},
+            "schemas": {"Reply": {"type": "object", "properties": {
+                "ok": {"type": "boolean"}, "result": {}, "error": {"type": "string"},
+                "ms": {"type": "integer"}, "image": {"type": "string"}}}},
+        },
+        "paths": paths,
+    }
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "zen-agent-http/1.0"
+
+    def log_message(self, *_):
+        pass  # zen-agentd logs every call already
+
+    def _send(self, status, body):
+        data = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _allowed(self):
+        if self.headers.get("Origin") is not None or self.headers.get("Host") not in HOSTS:
+            self._send(403, {"ok": False, "error": "only local programs may use this, not web pages"})
+            return False
+        given = self.headers.get("Authorization", "")
+        if not secrets.compare_digest(given.encode(), f"Bearer {self.server.token}".encode()):
+            self._send(401, {"ok": False, "error": f"needs 'Authorization: Bearer <token>' "
+                                                   f"with the token from {TOKEN_FILE}"})
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._allowed():
+            return
+        if self.path == "/tools":
+            self._send(200, openai_tools())
+        elif self.path == "/openapi.json":
+            self._send(200, openapi())
+        elif self.path == "/":
+            self._send(200, {"api": "Zen agent API", "docs": __doc__})
+        else:
+            self._send(404, {"ok": False, "error": "try GET /tools or POST /call/<method>"})
+
+    def do_POST(self):
+        if not self._allowed():
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            self._send(413, {"ok": False, "error": "request too large"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            self._send(400, {"ok": False, "error": "the body must be JSON"})
+            return
+        if not isinstance(body, dict):
+            self._send(400, {"ok": False, "error": "the body must be a JSON object"})
+            return
+        if self.path == "/call":
+            method, params = body.get("method", ""), body.get("params") or {}
+        elif self.path.startswith("/call/"):
+            method, params = self.path[len("/call/"):], body
+        else:
+            self._send(404, {"ok": False, "error": "POST /call/<method>"})
+            return
+        if not method or method.startswith("_"):
+            self._send(400, {"ok": False, "error": "which method? GET /tools lists them"})
+            return
+        reply = call(method, params, (self.headers.get("X-Agent") or "")[:24] or None)
+        if reply.get("ok") and method == "screenshot" and isinstance(reply.get("result"), str):
+            path = reply["result"].split(" (")[0]
+            try:
+                if os.path.getsize(path) < 4_000_000:
+                    with open(path, "rb") as file:
+                        reply["image"] = base64.b64encode(file.read()).decode()
+            except OSError:
+                pass
+        self._send(200, reply)
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    os.umask(0o077)
+    token = secrets.token_urlsafe(24)
+    tmp = TOKEN_FILE + ".tmp"
+    with open(tmp, "w") as file:
+        file.write(token + "\n")
+    os.replace(tmp, TOKEN_FILE)
+    server = Server(("127.0.0.1", PORT), Handler)
+    server.token = token
+    print(f"zen-agent-http on http://127.0.0.1:{PORT} (token in {TOKEN_FILE})",
+          file=sys.stderr, flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

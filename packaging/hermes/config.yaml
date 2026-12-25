@@ -1,0 +1,59 @@
+# Hermes profile for Atrium, the assistant on the desktop.
+model:
+  default: deepseek-flash
+  provider: deepseek
+  base_url: https://api.deepseek.com/v1
+mcp_servers:
+  zen:
+    command: /opt/atrium/bin/zen-agent-mcp
+    args: []
+    timeout: 120
+# wait for the desktop's tools before answering, and offer them to the model
+# directly instead of behind a search
+mcp_discovery_timeout: 20
+mcp_single_query_discovery_timeout: 20
+tools:
+  tool_search:
+    enabled: "off"
+platform_toolsets:
+  cli:
+    - code_execution
+    - cronjob
+    - delegation
+    - file
+    - memory
+    - session_search
+    - skills
+    - terminal
+    - todo
+    - tts
+    - vision
+    - web
+approvals:
+  mode: smart
+  single_query_mode: approve
+  smart_policy: |
+    This is the user's own Linux computer, running the Atrium desktop.
+    APPROVE ordinary work: reading and writing files in the home folder,
+    installing user-level packages, running scripts, media tools, changing app
+    and desktop settings, opening and closing apps.
+    DENY: anything with sudo or root; deleting outside the home folder, or
+    whole folders the user didn't name; touching ~/.hermes except
+    ~/.hermes/profiles/atrium; stopping zen-desktop, zennist or adb; reading
+    or printing API keys, passwords or ~/.config/zen-desktop/*-key.
+  deny:
+    - "*sudo *"
+    - "*rm -rf /*"
+    - "*mkfs*"
+    - "*dd if=*of=/dev/*"
+    - "*pkill*zen*"
+    - "*killall*zen*"
+    - "*.hermes/config.yaml*"
+tts:
+  provider: atrium
+  providers:
+    atrium:
+      type: command
+      command: "/opt/atrium/zen-home/voice/zen-say --wav {output_path} < {input_path}"
+      output_format: wav
+      timeout: 120

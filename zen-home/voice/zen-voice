@@ -1,0 +1,605 @@
+#!/opt/atrium/libexec/atrium-python voice
+"""Atrium's voice: the one service that owns the microphone and the speaker.
+
+Modes (one at a time):
+  type   hold A: what you say is typed into the focused window (local Whisper)
+  ask    click the panel's field: what you say goes to Atrium (local Whisper)
+  call   a live conversation (OpenAI Realtime), Atrium doing the real work
+Everything Atrium says (replies, reminders, calls) plays through one player,
+in OpenAI's voice (the offline Piper voice if that fails), and one detector
+listens while it plays: talking over Atrium cuts it off in every mode (out of
+a call, what you say then becomes your next request). Saying "stop" or
+"never mind" while asking stops Atrium.
+
+Commands: a word or a JSON object per line, on $XDG_RUNTIME_DIR/zen-voice.sock
+(or the zen-voice.fifo, for Zen's hooks):
+  start | stop | toggle               type mode (hold A)
+  ask-start | ask-stop                ask mode (the panel)
+  {"cmd": "say", "text": ...} | hush  speak a reply / stop speaking
+  {"cmd": "call-start", "context": ...} | call-end
+  {"cmd": "call-answer", "call_id": ..., "output": ...} | {"cmd": "call-text", "text": ...}
+  status | quit
+Events go to the Atrium panel (zen-hermes.sock), one JSON object per line.
+
+    zen-voice              run the service
+    zen-voice <command>    send a command (zen-voice say Hello)
+"""
+
+import fcntl
+import json
+import os
+import queue
+import re
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+import atrium_record as record  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "agents"))
+import agents  # noqa: E402
+from voicecore import (FRAME, MIC_RATE, PRE_ROLL, RUNTIME_DIR, Detector, Speaker,  # noqa: E402
+                       log, open_microphone, say)
+
+SOCKET_PATH = os.path.join(RUNTIME_DIR, "zen-voice.sock")
+FIFO = os.path.join(RUNTIME_DIR, "zen-voice.fifo")
+OLD_DICTATE_FIFO = os.path.join(RUNTIME_DIR, "zen-dictate.fifo")
+ZEN_TYPE = os.path.join(HERE, "..", "zen-type", "zen-type")
+MODEL = os.environ.get("ZEN_DICTATE_MODEL", "small.en")
+
+# Cutting speech into phrases
+PHRASE_PRE_ROLL = 15     # keep 300 ms before speech starts
+END_SILENCE_FRAMES = 30  # a 600 ms pause ends a phrase
+MAX_PHRASE_FRAMES = 600  # 12 s at most
+MIN_SPEECH_FRAMES = 8    # ignore clicks shorter than 160 ms
+MIC_LINGER = 1.5         # seconds the microphone stays open once nothing needs it
+
+# Whisper's habit of inventing text out of noise
+HALLUCINATIONS = re.compile(
+    r"^\W*(thank you|thanks for watching|you|bye|\[.*\]|\(.*\))\W*$", re.IGNORECASE)
+STOP_WORDS = re.compile(
+    r"^\W*(stop|stop it|stop talking|stop that|be quiet|quiet|shush|cancel|never ?mind|"
+    r"forget it|that'?s enough)\W*$", re.IGNORECASE)
+
+
+class PanelLink:
+    """Events (JSON lines) to one agent's panel (zen-hermes [--agent NAME])."""
+
+    def __init__(self, path):
+        self.path = path
+        self.sock = None
+        self.lock = threading.Lock()
+
+    def send(self, **event):
+        line = (json.dumps(event) + "\n").encode()
+        with self.lock:
+            for _attempt in range(2):
+                try:
+                    if self.sock is None:
+                        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        self.sock.connect(self.path)
+                    self.sock.sendall(line)
+                    return
+                except OSError:
+                    if self.sock is not None:
+                        self.sock.close()
+                    self.sock = None
+
+
+class Voice:
+    def __init__(self):
+        import numpy as np
+        self.np = np
+        self.lock = threading.RLock()
+        self.speaker = Speaker()
+        self.detector = Detector()
+        self.links = {}           # agent -> PanelLink
+        self.active = agents.MAIN  # the agent listening, speaking or on the call
+        self.call_agent = None
+        self.mode = None          # None | "type" | "ask" | "call"
+        self.pump = None          # the thread reading the microphone
+        self.mic_name = None
+        self.pre_roll = []        # the last frames heard, whatever the mode
+        self.phrase = []
+        self.speech_frames = 0
+        self.silent_frames = 0
+        self.typed_anything = False
+        self.context = ""         # recent words, helps Whisper with names and style
+        self.call = None
+        self.reply = 0            # the reply being said (a counter; 0: none)
+        self.replying = False
+        self.phrases = queue.Queue()
+        self.model = None
+        threading.Thread(target=self._load_model, daemon=True).start()
+
+    @property
+    def panel(self):
+        """The panel of the agent that is listening, speaking or on the call."""
+        return self.link(self.active)
+
+    def link(self, agent):
+        agent = agents.slug_of(agent) or agents.MAIN
+        if agent not in self.links:
+            self.links[agent] = PanelLink(agents.info(agent)["socket"])
+        return self.links[agent]
+
+    # --- commands ------------------------------------------------------------
+
+    def handle(self, command):
+        """A command (dict); returns an answer for status, else None."""
+        cmd = command.get("cmd", "")
+        agent = agents.slug_of(command.get("agent") or "") or agents.MAIN
+        if cmd in ("ask-start", "hermes-start", "say"):
+            self.active = agent  # its panel hears what follows
+        if cmd in ("call-end", "call-answer", "call-text") and \
+                command.get("agent") and agent != self.call_agent:
+            return None  # from the agent whose call was handed over: not this call
+        if cmd in ("start", "type-start"):
+            self.listen("type")
+        elif cmd in ("stop", "type-stop", "ask-stop", "hermes-stop"):
+            self.stop_listening()
+        elif cmd == "toggle":
+            if self.mode in ("type", "ask"):
+                self.stop_listening()
+            else:
+                self.listen("type")
+        elif cmd in ("ask-start", "hermes-start"):
+            self.listen("ask")
+        elif cmd == "say":
+            self.say(str(command.get("text", "")), agent)
+        elif cmd == "hush":
+            self.hush()
+        elif cmd == "call-start":
+            self.start_call(str(command.get("context", "")), agent)
+        elif cmd == "call-end":
+            with self.lock:  # hung up: free the mic and speaker now, close in the background
+                call, self.call = self.call, None
+                if self.mode == "call":
+                    self.mode = None
+                self.speaker.stop()
+            if call is not None:
+                call.end()
+        elif cmd == "call-answer":
+            if self.call is not None:
+                self.call.answer(command.get("call_id"), command.get("output", ""))
+        elif cmd == "call-text":
+            if self.call is not None:
+                self.call.text(command.get("text", ""))
+        elif cmd == "status":
+            return {"mode": self.mode, "replying": self.replying,
+                    "speaking": self.speaker.speaking(), "call": self.call is not None,
+                    "call_agent": self.call_agent if self.call is not None else None,
+                    "microphone": self.mic_name, "model_loaded": self.model is not None,
+                    "room": round(self.detector.room or 0), "echo": self.detector.echo}
+        elif cmd:
+            log(f"Unknown command: {cmd}")
+        return None
+
+    # --- listening (type and ask) ----------------------------------------------
+
+    def listen(self, mode):
+        with self.lock:
+            if self.mode == "call" or self.mode == mode:
+                return
+            if self.mode in ("type", "ask"):
+                self._finish_listening()
+            self.hush()  # you talk, Atrium goes quiet
+            self.mode = mode
+            self.typed_anything = False
+            self.phrase, self.speech_frames, self.silent_frames = [], 0, 0
+            log(f"Listening ({mode})")
+        self._ensure_pump()
+
+    def stop_listening(self):
+        with self.lock:
+            if self.mode in ("type", "ask"):
+                self._finish_listening()
+
+    def _finish_listening(self):
+        """Ends type/ask mode, keeping a phrase cut short (lock held)."""
+        mode = self.mode
+        if self.phrase:
+            self._finish_phrase(mode)
+        self.mode = None
+        if mode == "ask":
+            self.panel.send(event="stopped")
+        log("Stopped listening")
+
+    def _finish_phrase(self, mode):
+        if self.speech_frames >= MIN_SPEECH_FRAMES:
+            audio = self.np.concatenate(self.phrase).astype(self.np.float32) / 32768.0
+            if mode == "ask":
+                self.panel.send(event="transcribing")
+            self.phrases.put((audio, mode))
+        self.phrase, self.speech_frames, self.silent_frames = [], 0, 0
+
+    def _cut(self, frame, is_speech, mode):
+        """Cuts the stream into phrases at pauses (lock held)."""
+        if self.phrase:
+            self.phrase.append(frame)
+            if is_speech:
+                self.speech_frames += 1
+                self.silent_frames = 0
+            else:
+                self.silent_frames += 1
+            if self.silent_frames >= END_SILENCE_FRAMES or len(self.phrase) >= MAX_PHRASE_FRAMES:
+                self._finish_phrase(mode)
+        elif is_speech:
+            self.phrase = self.pre_roll[-PHRASE_PRE_ROLL:]
+            self.speech_frames, self.silent_frames = 1, 0
+            if mode == "ask":  # a call (the panel's own) waits while you talk
+                self.panel.send(event="speech")
+
+    # --- the microphone ----------------------------------------------------------
+
+    def _wants_mic(self):
+        return self.mode is not None or self.replying
+
+    def _ensure_pump(self):
+        with self.lock:
+            if self.pump is not None and self.pump.is_alive():
+                return
+            self.pump = threading.Thread(target=self._pump, daemon=True)
+            self.pump.start()
+
+    def _pump(self):
+        np = self.np
+        try:
+            microphone = open_microphone()
+        except Exception as error:  # noqa: BLE001
+            log(f"No microphone: {error}")
+            with self.lock:
+                if self.mode == "ask":
+                    self.panel.send(event="error", text=f"No microphone: {error}")
+                    self.panel.send(event="stopped")
+                if self.mode in ("type", "ask"):
+                    self.mode = None
+            return
+        self.mic_name = microphone.name
+        log(f"Microphone open ({microphone.name})")
+        leftover = b""
+        idle_since = None
+        try:
+            while True:
+                if self._wants_mic():
+                    idle_since = None
+                elif idle_since is None:
+                    idle_since = time.monotonic()
+                elif time.monotonic() - idle_since > MIC_LINGER:
+                    break
+                data = microphone.read()
+                if data is None:
+                    continue
+                if not data:
+                    log("Microphone stream ended")
+                    break
+                data = leftover + data
+                usable = len(data) - len(data) % (FRAME * 2)
+                leftover = data[usable:]
+                samples = np.frombuffer(data[:usable], dtype=np.int16)
+                if len(samples):
+                    self._hear(samples)
+        finally:
+            microphone.close()
+            self.mic_name = None
+            log("Microphone closed")
+            with self.lock:
+                if self.pump is threading.current_thread():
+                    self.pump = None
+                if self.mode in ("type", "ask"):
+                    self._finish_listening()
+            if self._wants_mic():  # needed again just as it closed
+                self._ensure_pump()
+
+    def _hear(self, samples):
+        np = self.np
+        frames = samples.reshape(-1, FRAME)
+        levels = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
+        to_call = []
+        with self.lock:
+            mode = self.mode
+            for frame, level in zip(frames, levels):
+                speaking = self.speaker.speaking()
+                is_speech, interrupted = self.detector.feed(float(level), speaking,
+                                                            self.speaker.since_start())
+                self.pre_roll.append(frame)
+                del self.pre_roll[:-PRE_ROLL]
+                if interrupted:
+                    mode = self._interrupted(mode)
+                    if mode == "call":
+                        to_call.extend(self.pre_roll)
+                    continue
+                if mode == "call":
+                    to_call.append(frame if not speaking else np.zeros_like(frame))
+                elif mode in ("type", "ask"):
+                    self._cut(frame, is_speech and not speaking, mode)
+            call = self.call
+        if mode == "call" and to_call and call is not None:
+            call.feed(np.concatenate(to_call))
+        if mode in ("ask", "call"):
+            self.panel.send(event="level", value=self.detector.meter(float(levels.max())))
+
+    def _interrupted(self, mode):
+        """The user talked over Atrium (lock held); returns the mode now."""
+        if mode == "call" and self.call is not None:
+            self.speaker.until = 0.0  # stop holding the mic back at once
+            self.call.interrupted()
+            return "call"
+        self.hush()
+        if mode in ("type", "ask"):
+            return mode
+        # a reply was playing: what you're saying is your next request
+        self.mode = "ask"
+        self.phrase = self.pre_roll[-PRE_ROLL:]
+        self.speech_frames, self.silent_frames = len(self.phrase), 0
+        self.panel.send(event="interrupted")
+        self.panel.send(event="speech")
+        log("Interrupted a reply: listening (ask)")
+        return "ask"
+
+    # --- transcribing ---------------------------------------------------------------
+
+    def _load_model(self):
+        from faster_whisper import WhisperModel
+        started = time.time()
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        self.model = WhisperModel(MODEL, device="cpu", compute_type="int8",
+                                  cpu_threads=min(12, os.cpu_count() or 4))
+        log(f"Loaded {MODEL} in {time.time() - started:.1f}s")
+        self._transcribe_loop()
+
+    def _transcribe_loop(self):
+        while True:
+            audio, mode = self.phrases.get()
+            started = time.time()
+            try:
+                segments, _info = self.model.transcribe(
+                    audio, language="en", beam_size=1, vad_filter=True,
+                    condition_on_previous_text=False, initial_prompt=self.context or None)
+                text = " ".join(segment.text.strip() for segment in segments).strip()
+            except Exception as error:  # noqa: BLE001
+                log(f"Transcription failed: {error}")
+                text = ""
+            seconds = len(audio) / MIC_RATE
+            if not text or HALLUCINATIONS.match(text):
+                log(f"({seconds:.1f}s of audio, nothing said)")
+                if mode == "ask":
+                    self.panel.send(event="nothing")
+                continue
+            log(f"Heard ({seconds:.1f}s audio, {time.time() - started:.2f}s): {text}")
+            if mode == "ask" and STOP_WORDS.match(text):
+                self.hush()
+                self.panel.send(event="stop-word", text=text)
+                continue
+            if mode == "ask":
+                self.panel.send(event="phrase", text=text)
+            else:
+                self._type(text)
+            self.context = (self.context + " " + text).strip()[-200:]
+
+    def _type(self, text):
+        if self.typed_anything:  # phrases follow each other like words in a sentence
+            text = " " + text
+        result = subprocess.run([ZEN_TYPE, text], capture_output=True, text=True)
+        if result.returncode != 0:
+            log(f"Typing failed: {result.stderr.strip()}")
+            return
+        self.typed_anything = True
+
+    # --- speaking ----------------------------------------------------------------
+
+    def say(self, text, agent=agents.MAIN):
+        text = re.sub(r"[*_`#>]", "", text).strip()
+        if not text:
+            return
+        with self.lock:
+            if self.mode == "call":
+                return  # the call has the floor
+            self.hush()
+            self.reply += 1
+            reply = self.reply
+            self.replying = True
+        try:
+            voice = agents.voice_of(agent)  # the agent's saved voice, read fresh
+        except Exception as error:  # noqa: BLE001
+            log(f"No voice for {agent}: {error!r}")
+            voice = None
+        threading.Thread(target=self._say, args=(reply, text, voice), daemon=True).start()
+        self._ensure_pump()  # listen for being talked over
+
+    def _say(self, reply, text, voice=None):
+        def cancelled():
+            return self.reply != reply
+        started = time.monotonic()
+        self.panel.send(event="saying")
+        try:
+            how = say(text, self.speaker, cancelled, voice)
+        except Exception as error:  # noqa: BLE001
+            log(f"Speaking failed: {error!r}")
+            how = "failed"
+        while not cancelled() and self.speaker.speaking():
+            time.sleep(0.05)
+        log(f"Said {len(text)} characters ({how}, {time.monotonic() - started:.1f}s)"
+            + (", cut off" if cancelled() else ""))
+        with self.lock:
+            if self.reply == reply:
+                self.replying = False
+                self.reply = 0
+        self.panel.send(event="said")
+
+    def hush(self):
+        """Stops a reply (not a call's voice)."""
+        with self.lock:
+            if self.replying:
+                self.reply = 0
+                self.replying = False
+                self.speaker.stop()
+
+    # --- a live call ---------------------------------------------------------------
+
+    def start_call(self, context, agent=agents.MAIN):
+        """One call at a time: calling another agent hands the line over."""
+        from voicecall import LiveCall
+        with self.lock:
+            if self.call is not None:
+                if self.call_agent == agent:
+                    return
+                old, self.call = self.call, None  # hang up the other agent's call
+                self.speaker.stop()
+                log(f"call handed over: {self.call_agent} -> {agent}")
+                old.end()
+            if self.mode in ("type", "ask"):
+                self._finish_listening()
+            self.hush()
+            self.mode = "call"
+            self.active = self.call_agent = agent
+            self.call = LiveCall(self.speaker, lambda **e: self._call_event(agent, **e), context,
+                                 on_end=self._call_ended, agent=agents.info(agent))
+        self._ensure_pump()
+
+    def _call_event(self, agent, **event):
+        kind = event.get("event")
+        if kind == "live-heard":
+            record.add("user", event.get("text"), "call", agent=agent)
+        elif kind == "live-said" and not event.get("after_tool"):
+            record.add("assistant", event.get("text"), "call", agent=agent)
+        self.link(agent).send(**event)
+
+    def _call_ended(self, call):
+        with self.lock:
+            if self.call is call:
+                self.call = None
+                if self.mode == "call":
+                    self.mode = None
+
+
+# --- running it ------------------------------------------------------------------
+
+def parse(line):
+    line = line.strip()
+    if not line:
+        return None
+    if line.startswith("{"):
+        try:
+            return json.loads(line)
+        except ValueError:
+            return None
+    word, _, rest = line.partition(" ")
+    command = {"cmd": word}
+    if rest:
+        command["text"] = rest
+    return command
+
+
+def serve_socket(voice, quit_event):
+    try:
+        os.unlink(SOCKET_PATH)
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(SOCKET_PATH)
+    os.chmod(SOCKET_PATH, 0o600)
+    server.listen(8)
+
+    def client_loop(client):
+        with client, client.makefile("rw") as stream:
+            for line in stream:
+                command = parse(line)
+                if command is None:
+                    continue
+                if command.get("cmd") == "quit":
+                    quit_event.set()
+                    return
+                answer = voice.handle(command)
+                if answer is not None:
+                    stream.write(json.dumps(answer) + "\n")
+                    stream.flush()
+
+    while True:
+        client, _ = server.accept()
+        threading.Thread(target=client_loop, args=(client,), daemon=True).start()
+
+
+def serve_fifo(voice, quit_event):
+    if os.path.exists(FIFO) and not stat.S_ISFIFO(os.stat(FIFO).st_mode):
+        os.unlink(FIFO)
+    if not os.path.exists(FIFO):
+        os.mkfifo(FIFO, 0o600)
+    while True:
+        with open(FIFO) as fifo:  # blocks until a hook writes; reopened after each
+            for line in fifo:
+                command = parse(line)
+                if command is None:
+                    continue
+                if command.get("cmd") == "quit":
+                    quit_event.set()
+                    return
+                voice.handle(command)
+
+
+def send(line, want_answer=False):
+    """Sends one command line to the running service."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(3)
+            sock.connect(SOCKET_PATH)
+            sock.sendall((line.strip() + "\n").encode())
+            if want_answer:
+                sock.shutdown(socket.SHUT_WR)
+                return sock.makefile().readline().strip() or "{}"
+    except OSError:
+        return None
+    return ""
+
+
+def serve():
+    # One service per user: a new login's replaces the one left over.
+    lock = open(os.path.join(RUNTIME_DIR, "zen-voice.lock"), "w")
+    for attempt in range(50):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if attempt == 0:
+                send("quit")
+            time.sleep(0.1)
+    else:
+        print("zen-voice: the running service did not quit", file=sys.stderr)
+        return
+    os.makedirs(os.path.expanduser("~/.local/state/zen"), exist_ok=True)
+    # The old voice-typing service (zen-dictate) hands over the microphone.
+    try:
+        fd = os.open(OLD_DICTATE_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "w") as fifo:
+            fifo.write("quit\n")
+        log("Asked the old zen-dictate service to quit")
+    except OSError:
+        pass
+    voice = Voice()
+    quit_event = threading.Event()
+    threading.Thread(target=serve_socket, args=(voice, quit_event), daemon=True).start()
+    threading.Thread(target=serve_fifo, args=(voice, quit_event), daemon=True).start()
+    log("Ready")
+    quit_event.wait()
+    log("Quitting")
+    if voice.call is not None:
+        voice.call.end()
+    voice.speaker.stop()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        line = " ".join(sys.argv[1:])
+        answer = send(line, want_answer=sys.argv[1] == "status")
+        if answer is None:
+            print("zen-voice is not running", file=sys.stderr)
+            sys.exit(1)
+        if answer:
+            print(answer)
+        sys.exit(0)
+    serve()

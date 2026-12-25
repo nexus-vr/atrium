@@ -1,0 +1,21 @@
+.Components
+[%autowidth.stretch]
+|===
+|prefix|description
+
+|zn_
+|Core component
+
+|zna_
+|Appearance of objects in immersive display system
+
+|zns_
+|Interactive shell in immersive display system
+
+|znr_
+|Rendering backend for immersive display system
+
+|zwnr_
+|zwnroot: thin library of the 3D window protocol
+
+|===

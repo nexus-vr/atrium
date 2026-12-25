@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Atrium
+Comment=A spatial desktop for Linux, in a VR headset
+Exec=/opt/atrium/libexec/atrium-session
+Type=Application
+DesktopNames=zen

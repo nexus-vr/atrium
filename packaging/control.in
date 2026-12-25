@@ -1,0 +1,16 @@
+Package: atrium
+Version: @VERSION@
+Architecture: amd64
+Maintainer: The Atrium project <noreply@example.org>
+Installed-Size: @SIZE@
+Section: x11
+Priority: optional
+Depends: @LIBS@, adb, bluez, bubblewrap, ca-certificates, curl, dbus-user-session, gir1.2-atspi-2.0, gir1.2-gcr-4, gir1.2-gdesktopenums-3.0, gir1.2-gdkpixbuf-2.0, gir1.2-gdm-1.0, gir1.2-girepository-3.0, gir1.2-gnomebg-4.0, gir1.2-gnomedesktop-4.0, gir1.2-graphene-1.0, gir1.2-gst-plugins-base-1.0, gir1.2-gstreamer-1.0, gir1.2-gtk-4.0, gir1.2-gweather-4.0, gir1.2-ibus-1.0, gir1.2-nm-1.0, gir1.2-polkit-1.0, gir1.2-secret-1, git, gnome-session-canberra, gnome-settings-daemon, gnome-shell, grim, gsettings-desktop-schemas, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, kitty, libatomic1, libcanberra0, libeis1, libglib2.0-bin, libnotify-bin, librsvg2-common, mutter-common, nautilus, network-manager, papirus-icon-theme, pciutils, pipewire-bin, playerctl, pulseaudio-utils, python3, python3-gi, python3-gi-cairo, python3-pil, python3-venv, socat, udisks2, upower, wireplumber, wl-clipboard, xdg-desktop-portal-gtk, xdg-terminal-exec, xdg-user-dirs, xdg-utils, xwayland, xz-utils
+Recommends: gnome-calculator, gnome-control-center, gnome-keyring, gnome-remote-desktop, gnome-text-editor, ibus, localsearch, orca, power-profiles-daemon, xdotool
+Description: Spatial desktop for Linux, in a VR headset
+ Atrium is a spatial desktop for Linux: a full VR desktop environment where
+ apps live as windows around you, built for headsets rather than streamed
+ into one. It adds "Atrium" to the login screen and talks to a Meta Quest over
+ USB. Run atrium-setup afterwards; the AI assistant is optional.
+ .
+ This is an early alpha.

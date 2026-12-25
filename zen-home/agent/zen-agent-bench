@@ -1,0 +1,116 @@
+#!/usr/bin/python3
+"""zen-agent-bench: times the agent API on common tasks, to catch slowdowns.
+
+Opens Calculator, works out 12 x 9 through the API, reads windows and files,
+then closes it. Prints each step's time and appends a line per run to
+~/.local/state/zen/agent-bench.csv (date, then milliseconds per step), and
+compares with the previous run.
+
+    zen-agent-bench          one run
+    zen-agent-bench 3        three runs, best time per step
+"""
+
+import csv
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from zen_agent_client import Client  # noqa: E402
+
+LOG = os.path.expanduser("~/.local/state/zen/agent-bench.csv")
+
+
+def ref_of(text, label):
+    """The ref of a button labelled `label` in a snapshot."""
+    for line in text.splitlines():
+        if re.search(rf"\bbutton\b.*[\"“]{re.escape(label)}[\"”]", line):
+            found = re.search(r"\b(e\d+)\b", line)
+            if found:
+                return found.group(1)
+    return None
+
+
+TESTING = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "zen-testing")
+
+
+def run_once(client):
+    times, notes = {}, []
+
+    def step(name, method, params=None):
+        started = time.perf_counter()
+        reply = client.call(method, params or {})
+        times[name] = (time.perf_counter() - started) * 1000
+        if not reply.get("ok"):
+            notes.append(f"{name}: {reply.get('error')}")
+            return ""
+        result = reply.get("result")
+        return result if isinstance(result, str) else str(result)
+
+    step("windows", "windows")
+    step("overview", "overview")
+    opened = step("launch", "launch", {"app": "calculator"})
+    window = "calculator"
+    snapshot = step("snapshot", "snapshot", {"window": window})
+    refs = {label: ref_of(snapshot or opened, label) for label in ("1", "2", "9", "×", "=")}
+    if all(refs.values()):
+        step("do (5 clicks)", "do", {"steps": [
+            {"click": refs["1"]}, {"click": refs["2"]}, {"click": refs["×"]},
+            {"click": refs["9"]}, {"click": refs["="]}]})
+        shown = step("read", "read", {"window": window})
+        if "108" not in shown:
+            notes.append("calculator did not show 108")
+    else:
+        notes.append(f"calculator buttons not found: {refs}")
+    step("ocr", "ocr", {"window": window})
+    step("screenshot", "screenshot", {"window": window})
+    step("files search", "files", {"action": "search", "query": "pictures"})
+    step("files recent", "files", {"action": "recent", "limit": 5})
+    step("close", "window", {"action": "close", "window": window})
+    return times, notes
+
+
+def main():
+    runs = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 1
+    client = Client(by="benchmark")
+    best, all_notes = {}, []
+    open(TESTING, "w").close()  # its Calculator stays out of the launcher's Recent
+    try:
+        results = [run_once(client) for _ in range(runs)]
+    finally:
+        os.remove(TESTING)
+    for times, notes in results:
+        all_notes += notes
+        for name, ms in times.items():
+            best[name] = min(ms, best.get(name, ms))
+    previous = {}
+    try:
+        with open(LOG) as file:
+            rows = list(csv.reader(file))
+        if len(rows) >= 2:
+            previous = dict(zip(rows[0][1:], map(float, rows[-1][1:])))
+    except (OSError, ValueError):
+        rows = []
+    total = sum(best.values())
+    print(f"{'step':<16}{'ms':>8}{'before':>10}")
+    for name, ms in best.items():
+        before = previous.get(name)
+        flag = "  slower" if before and ms > before * 1.5 and ms - before > 50 else ""
+        print(f"{name:<16}{ms:>8.0f}{(f'{before:.0f}' if before else '-'):>10}{flag}")
+    print(f"{'total':<16}{total:>8.0f}{(f'{sum(previous.values()):.0f}' if previous else '-'):>10}")
+    for note in all_notes:
+        print("note:", note)
+    names = list(best)
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    write_header = not rows or rows[0][1:] != names
+    with open(LOG, "a", newline="") as file:
+        writer = csv.writer(file)
+        if write_header:
+            writer.writerow(["date"] + names)
+        writer.writerow([time.strftime("%Y-%m-%d %H:%M")] + [f"{best[n]:.0f}" for n in names])
+    return 1 if all_notes else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

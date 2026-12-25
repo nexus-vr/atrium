@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Comment=Pin a note in the room
+Exec=/opt/atrium/zen-home/notes/zen-note
+Icon=accessories-text-editor
+OnlyShowIn=zen;
+Categories=Utility;
+StartupNotify=false

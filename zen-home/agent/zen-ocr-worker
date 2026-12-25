@@ -1,0 +1,54 @@
+#!/opt/atrium/libexec/atrium-python ocr
+"""OCR worker for zen-agent: reads one image path per line on stdin (path<TAB>invert to read it
+inverted), writes
+one JSON line per image: [{"text", "x", "y", "w", "h", "score"}, ...] with
+x, y the center of each piece of text in the image's pixels. Stays running
+so the model loads once."""
+
+import json
+import sys
+import warnings
+
+warnings.filterwarnings("ignore")
+
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+from rapidocr_onnxruntime import RapidOCR  # noqa: E402
+
+# looser than the defaults so single characters on buttons are found too
+engine = RapidOCR(box_thresh=0.3, text_score=0.3, unclip_ratio=2.0)
+DETECT_SIDE = 736  # the detector's own size for an image's short side
+
+for line in sys.stdin:
+    path, _, mode = line.strip().partition("\t")
+    if not path:
+        continue
+    try:
+        picture = Image.open(path).convert("RGB")
+        if mode == "invert":  # dark text on light buttons
+            picture = Image.eval(picture, lambda v: 255 - v)
+        width, height = picture.size
+        if min(width, height) < DETECT_SIDE:
+            # the detector blows the short side up to 736 px, smearing a thin
+            # strip (a 54 px bar became one unreadable blob): pad it with its
+            # background instead, so the text keeps its real size
+            pixels = np.array(picture).reshape(-1, 3)
+            background = tuple(int(v) for v in np.median(pixels, axis=0))
+            canvas = Image.new("RGB", (max(width, DETECT_SIDE), max(height, DETECT_SIDE)), background)
+            canvas.paste(picture, (0, 0))
+            picture = canvas
+        image = np.array(picture)
+        found, _ = engine(image)
+        items = []
+        for box, text, score in found or []:
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            if sum(xs) / 4 > width or sum(ys) / 4 > height:
+                continue  # in the padding
+            items.append({"text": text, "x": round(sum(xs) / 4), "y": round(sum(ys) / 4),
+                          "w": round(max(xs) - min(xs)), "h": round(max(ys) - min(ys)),
+                          "score": round(float(score), 2)})
+        items.sort(key=lambda i: (round(i["y"] / 12), i["x"]))
+        print(json.dumps(items), flush=True)
+    except Exception as error:  # noqa: BLE001
+        print(json.dumps({"error": str(error)}), flush=True)

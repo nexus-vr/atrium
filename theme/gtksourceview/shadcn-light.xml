@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Atrium Chalk: shadcn-dark.xml in the light look. Text Editor takes the one that fits. -->
+<style-scheme id="shadcn-light" name="shadcn light" version="1.0" kind="light">
+  <author>ZEN spatial desktop</author>
+  <description>Soft light grey background, dark text.</description>
+
+  <color name="bg" value="#e4e2df"/>
+  <color name="fg" value="#1c1917"/>
+  <color name="muted" value="#77716a"/>
+  <color name="subtle" value="#5f5a54"/>
+  <color name="line" value="#dad7d3"/>
+  <color name="border" value="#cac6c1"/>
+  <color name="sel" value="#aea9a2"/>
+  <color name="red" value="#b91c1c"/>
+  <color name="green" value="#15803d"/>
+  <color name="blue" value="#1d4ed8"/>
+  <color name="yellow" value="#a16207"/>
+  <color name="violet" value="#7e22ce"/>
+
+  <style name="text" foreground="fg" background="bg"/>
+  <style name="selection" foreground="fg" background="sel"/>
+  <style name="selection-unfocused" foreground="fg" background="border"/>
+  <style name="cursor" foreground="fg"/>
+  <style name="current-line" background="line"/>
+  <style name="current-line-number" foreground="fg" background="line"/>
+  <style name="line-numbers" foreground="muted" background="bg"/>
+  <style name="right-margin" foreground="border" background="bg"/>
+  <style name="bracket-match" foreground="fg" background="sel" bold="true"/>
+  <style name="search-match" foreground="bg" background="yellow"/>
+  <style name="draw-spaces" foreground="border"/>
+
+  <style name="def:comment" foreground="muted" italic="true"/>
+  <style name="def:string" foreground="green"/>
+  <style name="def:keyword" foreground="violet"/>
+  <style name="def:type" foreground="blue"/>
+  <style name="def:function" foreground="blue"/>
+  <style name="def:number" foreground="yellow"/>
+  <style name="def:constant" foreground="yellow"/>
+  <style name="def:identifier" foreground="fg"/>
+  <style name="def:preprocessor" foreground="subtle"/>
+  <style name="def:error" foreground="red" underline="error"/>
+  <style name="def:note" foreground="bg" background="yellow"/>
+
+  <style name="def:heading" foreground="fg" bold="true"/>
+  <style name="markdown:header" foreground="fg" bold="true"/>
+  <style name="def:emphasis" italic="true"/>
+  <style name="def:strong-emphasis" bold="true"/>
+  <style name="def:link-text" foreground="blue"/>
+  <style name="def:list-marker" foreground="muted"/>
+</style-scheme>

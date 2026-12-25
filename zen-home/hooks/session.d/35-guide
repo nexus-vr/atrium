@@ -1,0 +1,3 @@
+#!/bin/sh
+# What the controllers do, at the first login.
+exec "${ZEN_HOME_DIR:-/opt/atrium/zen-home}/guide/zen-guide" --first

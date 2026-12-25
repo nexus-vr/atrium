@@ -1,0 +1,14 @@
+= Build the Atrium compositor
+
+The compositor is a meson project. It needs wlroots 0.15, the zen-remote server
+library, and the 3D window protocol package named in `meson.build`, all
+installed into the same prefix.
+
+[source, shell]
+----
+$ meson setup build --prefix=/opt/atrium
+$ ninja -C build install
+----
+
+Log out and back in to run the new build. The headset side is the Atrium app in
+`zen-mirror`; zen-remote connects the two.

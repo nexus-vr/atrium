@@ -1,0 +1,337 @@
+#!/usr/bin/python3
+"""Notes pinned in the room: small cards you (or an AI) leave around you.
+
+Each note is its own window, saved as you type and opened again at login.
+Closing a note's window puts it away (kept in notes/closed/ for undo).
+
+    zen-note                      a new empty note
+    zen-note [--id ID] [--title T] [--by WHO] --add TEXT   a new note
+    zen-note --restore            open every saved note (at login)
+    zen-note --append ID TEXT     add a line to a note
+    zen-note --remove ID          put a note away
+    zen-note --hidden             start in the background
+"""
+
+import json
+import os
+import sys
+import time
+import uuid
+
+# no portal round trips at startup (they can hang for 25 s under Zen)
+os.environ["GDK_DEBUG"] = ",".join(
+    filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "dev.atrium.Note"
+NOTES_DIR = os.path.expanduser("~/.local/state/zen/notes")
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+WINDOWS_FILE = os.path.join(RUNTIME_DIR, "zen-windows.json")  # Zen's window list
+CONTROL_FIFO = os.path.join(RUNTIME_DIR, "zen-control")
+CLOSED_DIR = os.path.join(NOTES_DIR, "closed")
+
+for folder in ("bar", "look"):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), folder))
+import atrium_theme  # noqa: E402
+import clock  # noqa: E402
+
+CSS = b"""
+window.note {
+  background-color: #0a0a0a;
+  background-image: radial-gradient(circle, #1c1c1c 1px, transparent 1.5px);
+  background-size: 14px 14px;
+}
+.note-box { padding: 16px 18px 14px 18px; }
+.note-title {
+  background: transparent; border: none; box-shadow: none; outline: none;
+  color: #fafafa; font-size: 17px; font-weight: 600; padding: 0; min-height: 0;
+}
+.note-title text placeholder { color: #737373; }
+.note-meta { color: #a3a3a3; font-size: 13px; }
+.note-sep { margin: 10px 0; }
+textview.note-body, textview.note-body text {
+  background: transparent; color: #d4d4d4; font-size: 15px;
+}
+textview.note-body text selection, .note-title selection {
+  background-color: var(--sky); color: var(--on-pastel);
+}
+"""
+
+
+def note_path(note_id, folder=NOTES_DIR):
+    return os.path.join(folder, f"{note_id}.json")
+
+
+def load_notes():
+    notes = []
+    try:
+        names = sorted(os.listdir(NOTES_DIR))
+    except OSError:
+        return notes
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(NOTES_DIR, name)) as f:
+                notes.append(json.load(f))
+        except (OSError, ValueError):
+            continue
+    return sorted(notes, key=lambda n: n.get("created", 0))
+
+
+def save_note(note):
+    os.makedirs(NOTES_DIR, exist_ok=True)
+    note["updated"] = time.time()
+    tmp = note_path(note["id"]) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(note, f)
+    os.replace(tmp, note_path(note["id"]))
+
+
+def put_away(note_id):
+    """Moves a note out of the room (kept in closed/, so it can come back)."""
+    os.makedirs(CLOSED_DIR, exist_ok=True)
+    try:
+        os.replace(note_path(note_id), note_path(note_id, CLOSED_DIR))
+    except OSError:
+        pass
+
+
+def zen_note_windows():
+    """Zen's windows of this app: {zen id: center [x, y, z]}."""
+    try:
+        with open(WINDOWS_FILE) as f:
+            listed = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {w["id"]: w.get("center") for w in listed if w.get("app_id") == APP_ID}
+
+
+def zen(line):
+    try:
+        fd = os.open(CONTROL_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, (line + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+class NoteWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, note):
+        super().__init__(application=app, title=note.get("title") or "Note")
+        self.note = note
+        self.add_css_class("note")
+        self.set_default_size(360, 280)
+        self.set_decorated(False)  # Zen gives every window its own × and move bar
+        self._save_timer = 0
+        self.closing_by_app = False
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.add_css_class("note-box")
+
+        self.title = Gtk.Entry()
+        self.title.add_css_class("note-title")
+        self.title.set_has_frame(False)
+        self.title.set_placeholder_text("Note")
+        self.title.set_text(note.get("title", ""))
+        self.title.connect("changed", self._on_changed)
+        box.append(self.title)
+
+        self.meta = Gtk.Label(xalign=0)
+        self.meta.add_css_class("note-meta")
+        box.append(self.meta)
+
+        sep = Gtk.Box()
+        sep.add_css_class("note-sep")
+        box.append(sep)
+
+        self.body = Gtk.TextView()
+        self.body.add_css_class("note-body")
+        self.body.set_wrap_mode(3)  # WORD_CHAR
+        self.body.set_vexpand(True)
+        self.body.get_buffer().set_text(note.get("text", ""))
+        self.body.get_buffer().connect("changed", self._on_changed)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_vexpand(True)
+        scroller.set_child(self.body)
+        box.append(scroller)
+
+        self.set_child(box)
+        self._show_meta()
+        # the cursor at the end of the text (focus on the title would show it selected)
+        self.set_focus(self.body)
+        buffer = self.body.get_buffer()
+        buffer.place_cursor(buffer.get_end_iter())
+        self.connect("close-request", self._on_close_request)
+
+    def _show_meta(self):
+        by = self.note.get("by")
+        when = GLib.DateTime.new_from_unix_local(int(self.note.get("created", time.time())))
+        when = f"{when.format('%a %-d %b')}, {clock.time(when)}"
+        self.meta.set_label(f"{by} · {when}" if by else when)
+
+    def _on_changed(self, *_args):
+        if self._save_timer:
+            GLib.source_remove(self._save_timer)
+        self._save_timer = GLib.timeout_add(400, self._save)
+
+    def _save(self):
+        self._save_timer = 0
+        buffer = self.body.get_buffer()
+        self.note["title"] = self.title.get_text()
+        self.note["text"] = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+        self.set_title(self.note["title"] or "Note")
+        save_note(self.note)
+        return GLib.SOURCE_REMOVE
+
+    def _on_close_request(self, _window):
+        if self._save_timer:
+            self._save()
+        if not self.closing_by_app:  # closed by you: the note is put away
+            put_away(self.note["id"])
+        return False
+
+
+class NoteApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.windows_by_id = {}
+        self.zen_ids = {}   # note id -> Zen's id for its window
+        self.queue = []     # notes waiting to open, one at a time
+        self.waiting = None  # (note, Zen ids before it, deadline)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        atrium_theme.use_css(CSS.decode(),  # Vanta or Chalk, live
+                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        GLib.timeout_add(250, self._pair_windows)
+        GLib.timeout_add_seconds(3, self._remember_places)
+
+    def open_note(self, note):
+        """Opens notes one at a time, so each new Zen window is known to be
+        that note's (they can share a title)."""
+        if note["id"] in self.windows_by_id:
+            self.windows_by_id[note["id"]].present()
+            return
+        self.queue.append(note)
+        self._open_next()
+
+    def _open_next(self):
+        if self.waiting or not self.queue:
+            return
+        note = self.queue.pop(0)
+        self.waiting = (note, set(zen_note_windows()), time.time() + 3)
+        self.show_note(note)
+
+    def _pair_windows(self):
+        if self.waiting:
+            note, before, deadline = self.waiting
+            new = [i for i in zen_note_windows() if i not in before
+                   and i not in self.zen_ids.values()]
+            if new or time.time() > deadline:
+                if new:
+                    self.zen_ids[note["id"]] = new[0]
+                    place = note.get("place")
+                    if place and len(place) == 3:  # back where it was left
+                        zen("move %d %.3f %.3f %.3f" % (new[0], *place))
+                self.waiting = None
+                self._open_next()
+        return GLib.SOURCE_CONTINUE
+
+    def _remember_places(self):
+        listed = zen_note_windows()
+        for note_id, zen_id in list(self.zen_ids.items()):
+            window = self.windows_by_id.get(note_id)
+            center = listed.get(zen_id)
+            if window is None or zen_id not in listed:
+                self.zen_ids.pop(note_id, None)
+                continue
+            old = window.note.get("place")
+            if center and (not old or max(abs(a - b) for a, b in zip(center, old)) > 0.02):
+                window.note["place"] = [round(c, 3) for c in center]
+                save_note(window.note)
+        return GLib.SOURCE_CONTINUE
+
+    def show_note(self, note):
+        window = self.windows_by_id.get(note["id"])
+        if window is None:
+            window = NoteWindow(self, note)
+            self.windows_by_id[note["id"]] = window
+            window.connect("destroy", lambda _w, i=note["id"]: self.windows_by_id.pop(i, None))
+        window.present()
+        return window
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()[1:]
+        if "--hidden" in args:
+            self.hold()
+            return 0
+        if "--restore" in args:
+            self.hold()  # stays for the session, ready for new notes
+            for note in load_notes():
+                self.open_note(note)
+            return 0
+        if "--append" in args:  # --append ID TEXT: a new line at the end
+            index = args.index("--append")
+            note_id = args[index + 1] if index + 1 < len(args) else ""
+            text = " ".join(args[index + 2:])
+            window = self.windows_by_id.get(note_id)
+            if window is not None:
+                buffer = window.body.get_buffer()
+                current = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+                buffer.insert(buffer.get_end_iter(), ("\n" if current.strip() else "") + text)
+                window._save()  # at once: the caller may read it back
+            else:
+                try:
+                    with open(note_path(note_id)) as f:
+                        note = json.load(f)
+                    note["text"] = (note.get("text", "").rstrip("\n") + "\n" + text).lstrip("\n")
+                    save_note(note)
+                except (OSError, ValueError):
+                    pass
+            return 0
+        if "--remove" in args:
+            index = args.index("--remove")
+            note_id = args[index + 1] if index + 1 < len(args) else ""
+            put_away(note_id)
+            window = self.windows_by_id.get(note_id)
+            if window is not None:
+                window.closing_by_app = True
+                window.close()
+            return 0
+        title, text, by = "", "", None
+        if "--title" in args:
+            index = args.index("--title")
+            title = args[index + 1] if index + 1 < len(args) else ""
+            del args[index:index + 2]
+        if "--by" in args:
+            index = args.index("--by")
+            by = args[index + 1] if index + 1 < len(args) else None
+            del args[index:index + 2]
+        note_id = uuid.uuid4().hex[:8]
+        if "--id" in args:  # the caller picks it, to refer to the note later
+            index = args.index("--id")
+            note_id = "".join(c for c in (args[index + 1] if index + 1 < len(args) else "")
+                              if c.isalnum())[:16] or note_id
+            del args[index:index + 2]
+        if "--add" in args:
+            index = args.index("--add")
+            text = " ".join(args[index + 1:])
+        note = {"id": note_id, "title": title, "text": text,
+                "created": time.time(), "by": by}
+        save_note(note)
+        self.open_note(note)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(NoteApp().run(sys.argv))

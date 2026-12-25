@@ -1,0 +1,2 @@
+# Lets the logged-in user reach a Meta Quest over USB (adb).
+SUBSYSTEM=="usb", ATTR{idVendor}=="2833", MODE="0660", TAG+="uaccess"

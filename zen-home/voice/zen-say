@@ -1,0 +1,106 @@
+#!/opt/atrium/libexec/atrium-python voice
+"""Says text (arguments, or stdin) in Atrium's voice: through the voice
+service (zen-voice), so it shares one speaker with everything else and can
+be talked over. If the service isn't running, it speaks on its own.
+
+  zen-say --wav OUT.wav [text]   writes the speech to a file instead (for
+                                 Hermes's own TTS: `atrium` /voice speaks
+                                 with Atrium's voice too)"""
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+import json  # noqa: E402
+import socket  # noqa: E402
+
+import queue  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import wave  # noqa: E402
+
+import voicecore  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "agents"))
+import agents  # noqa: E402
+from voicecore import RUNTIME_DIR, Speaker, log, say  # noqa: E402
+
+
+def write_wav(path, text):
+    """Atrium's voice into a WAV file: OpenAI's (marin) when it can, else the
+    offline Piper voice."""
+    config = voicecore.settings()
+    key = voicecore.read_key()
+    if key:
+        voice = agents.voice_of(agents.MAIN)  # Atrium's saved voice (live.json's until picked)
+        model = config.get("tts_model", "gpt-4o-mini-tts")
+        streams = []
+        for piece in voicecore.split_for_speech(text):
+            chunks = queue.Queue()
+            threading.Thread(target=voicecore.openai_stream,
+                             args=(key, piece, voice, model, chunks), daemon=True).start()
+            streams.append(chunks)
+        pcm = bytearray()
+        failed = False
+        for chunks in streams:
+            while True:
+                item = chunks.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    log(f"zen-say --wav: OpenAI voice failed, using Piper: {item}")
+                    failed = True
+                    break
+                pcm += item
+            if failed:
+                break
+        if not failed:
+            with wave.open(path, "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(24000)
+                out.writeframes(bytes(pcm))
+            return
+    rate = 22050
+    try:
+        with open(voicecore.PIPER_VOICE + ".json") as file:
+            rate = int(json.load(file).get("audio", {}).get("sample_rate", rate))
+    except (OSError, ValueError):
+        pass
+    raw = subprocess.run([f"{voicecore.TTS_DIR}/.venv/bin/piper", "-m", voicecore.PIPER_VOICE,
+                          "--output-raw"], input=(text + "\n").encode(),
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+    with wave.open(path, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(raw)
+
+
+def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "--wav":
+        text = " ".join(sys.argv[3:]) if len(sys.argv) > 3 else sys.stdin.read()
+        if text.strip():
+            write_wav(sys.argv[2], text.strip())
+        return
+    text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else sys.stdin.read()
+    text = text.strip()
+    if not text:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2)
+            sock.connect(os.path.join(RUNTIME_DIR, "zen-voice.sock"))
+            sock.sendall((json.dumps({"cmd": "say", "text": text}) + "\n").encode())
+        return
+    except OSError:
+        log("zen-say: the voice service isn't running; speaking directly")
+    speaker = Speaker()
+    say(text, speaker, lambda: False)
+    while speaker.speaking():
+        time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()

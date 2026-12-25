@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package zen.remote;
+
+// XR input (controllers and tracked hands) flowing from the headset back to
+// the desktop. The desktop polls the headset for the latest snapshot.
+service XrInputService
+{
+  rpc Get(XrInputGetRequest) returns (XrInputStateMessage);
+}
+
+message XrInputGetRequest {}
+
+message XrPoseMessage
+{
+  float position_x = 1;
+  float position_y = 2;
+  float position_z = 3;
+  float orientation_x = 4;
+  float orientation_y = 5;
+  float orientation_z = 6;
+  float orientation_w = 7;
+}
+
+message XrPointerMessage
+{
+  bool active = 1;      // aim pose is valid this frame
+  uint32 source = 2;    // see zen::remote::XrPointerSource
+  XrPoseMessage aim = 3;  // in the shared world (app) space
+  float select = 4;     // trigger value, or pinch strength for hands (0..1)
+  float squeeze = 5;    // grip value (0..1)
+  float thumbstick_x = 6;
+  float thumbstick_y = 7;
+  uint32 buttons = 8;   // bit set of zen::remote::XrButton
+}
+
+message XrInputStateMessage
+{
+  uint64 sequence = 1;  // increases whenever the headset samples new input
+  XrPointerMessage left = 2;
+  XrPointerMessage right = 3;
+  bool head_valid = 4;
+  XrPoseMessage head = 5;
+}

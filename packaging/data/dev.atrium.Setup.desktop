@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Set up Atrium
+Comment=Connect your headset and add the assistant
+Exec=/opt/atrium/bin/atrium-setup
+Icon=dev.atrium.Atrium
+Terminal=true
+Categories=Settings;
+Keywords=vr;quest;headset;assistant;

@@ -1,0 +1,1027 @@
+[
+ {
+  "name": "agents",
+  "doc": "The AI agents on the desktop and their shared board. action: list\n(default: who is open, who is working on what, the windows each is\nusing, recent messages) | message (text, to: an agent's name, or\neveryone) | open (name: an agent, or a Hermes profile) | close (name)\n| new (name, text: what it is for; opens it). Check it before taking\nover a window, and message an agent whose work overlaps yours.",
+  "params": [
+   {
+    "name": "action",
+    "required": false,
+    "default": "list"
+   },
+   {
+    "name": "name",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "text",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "to",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "apps",
+  "doc": "Installed apps (name and id), filtered by `query`.",
+  "params": [
+   {
+    "name": "query",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "arrange",
+  "doc": "Arrange windows: layout = tile (auto-arrange on: windows share a\nwall in front of the user; windows the user took out of it stay out,\nunless named in windows, which go back in) | free (auto-arrange off) |\nrow (side by side on an arc, given windows or all; with auto-arrange\non, just those leave the grid) | stack (one in front) |\noverview (every window shrinks into a grid in front of the user to\npick one from, like Alt+Tab; temporary: picking one, Escape or\noverview_off puts them all back).",
+  "params": [
+   {
+    "name": "layout",
+    "required": false,
+    "default": "tile"
+   },
+   {
+    "name": "windows",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "browser",
+  "doc": "Drive a web browser (Chrome/Chromium/Firefox) in one call:\naction = state (url, page title, tabs) | go (open `url` in this tab;\nwaits for it to load, returns the start of the page text) | text\n(page text, up to max_chars) | links (links with refs and addresses,\nfiltered by `query`) | tab (switch to tab by ref, number or title) |\nnew (new tab, opens `url` if given) | close (this tab) | back |\nforward | reload.",
+  "params": [
+   {
+    "name": "action",
+    "required": false,
+    "default": "state"
+   },
+   {
+    "name": "url",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "tab",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "query",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "max_chars",
+    "required": false,
+    "default": 8000
+   },
+   {
+    "name": "limit",
+    "required": false,
+    "default": 40
+   }
+  ]
+ },
+ {
+  "name": "click",
+  "doc": "Click (activate) a button, link, menu item, tab, list row... by ref\nor by name. Reports what changed.",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "click_at",
+  "doc": "Click at pixel (x, y) inside a window's content (for canvases,\nimages, apps that can't be read). button 1 left, 3 right; count 2 =\ndouble click.",
+  "params": [
+   {
+    "name": "x",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "y",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "button",
+    "required": false,
+    "default": 1
+   },
+   {
+    "name": "count",
+    "required": false,
+    "default": 1
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "click_text",
+  "doc": "Find text in a window's pixels (OCR) and click its center: for\nbuttons and labels in apps that can't be read. Prefers an exact\nmatch; `nth` picks among several (top to bottom). Words and digits\nread well; lone symbols (=, arrows) often don't: press keys instead.",
+  "params": [
+   {
+    "name": "text",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "nth",
+    "required": false,
+    "default": 1
+   },
+   {
+    "name": "button",
+    "required": false,
+    "default": 1
+   },
+   {
+    "name": "count",
+    "required": false,
+    "default": 1
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "clipboard",
+  "doc": "Read the clipboard, or set it to `text`.",
+  "params": [
+   {
+    "name": "text",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "do",
+  "doc": "Run several actions in one call. steps: a list like\n[{\"click\": \"e4\"}, {\"set_text\": [\"e7\", \"hello\"]}, {\"key\": \"Return\"},\n{\"wait\": {\"text\": \"Saved\"}}, {\"launch\": \"files\"}]; any method works,\nwith its arguments as a dict, a list, or one value. A step may add\n\"expect\": \"some text\" to check that text is then on screen. Stops at\nthe first failure and says where.",
+  "params": [
+   {
+    "name": "steps",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "stop_on_error",
+    "required": false,
+    "default": true
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "double_click",
+  "doc": "Double-click an element with the pointer (opens files and rows).",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "events",
+  "doc": "What happened (windows opened, closed, focused, retitled; desktop\nnotifications) after event number `since` (leave out: from now on). Waits up to\n`wait` seconds for the first one (or one containing `match`), so it\nreplaces polling: e.g. wait for a download, a page title, a dialog.\nReturns the events and the number to pass as `since` next time.",
+  "params": [
+   {
+    "name": "since",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "wait",
+    "required": false,
+    "default": 10
+   },
+   {
+    "name": "match",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "files",
+  "doc": "Files without the file manager (fast): action = list (path, default\nhome) | search (query: words in the name, newest first; content=true\nsearches inside documents) | recent (files used, saved or downloaded\nlately, newest first; query narrows by name, path by folder) | info\n(path) | open (path) | copy / move (path, to) | mkdir (path) | trash\n(path; asks first). Paths may start with ~.",
+  "params": [
+   {
+    "name": "action",
+    "required": false,
+    "default": "list"
+   },
+   {
+    "name": "path",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "query",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "to",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "content",
+    "required": false,
+    "default": false
+   },
+   {
+    "name": "limit",
+    "required": false,
+    "default": 30
+   }
+  ]
+ },
+ {
+  "name": "fill",
+  "doc": "Fill a form in one call. fields: {\"label\": value} \u2014 text for text\nfields, true/false for check boxes and switches, an option's name for\ndrop-downs. press: a button to click afterwards (\"Sign in\", \"Save\");\nsubmit=true presses Enter instead. Works in web pages and apps alike.",
+  "params": [
+   {
+    "name": "fields",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "press",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "submit",
+    "required": false,
+    "default": false
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "find",
+  "doc": "Elements whose name or text contains `query` (any window if\nwindow='all'), best matches first, with refs.",
+  "params": [
+   {
+    "name": "query",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "role",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "limit",
+    "required": false,
+    "default": 20
+   }
+  ]
+ },
+ {
+  "name": "focus",
+  "doc": "Move the keyboard focus to an element (ref), or bring a window to\nthe front and focus it (window).",
+  "params": [
+   {
+    "name": "ref",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "help",
+  "doc": "List every method with its one-line description.",
+  "params": []
+ },
+ {
+  "name": "home",
+  "doc": "Show or hide the app launcher (Home view).",
+  "params": []
+ },
+ {
+  "name": "inspect",
+  "doc": "Details of one element: role, name, states, value, actions, text.",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "key",
+  "doc": "Press keys or shortcuts in the focused window (or `window`, after\nfocusing it): \"Return\", \"ctrl+s\", [\"ctrl+l\", \"Tab\"], \"alt+F4\"; names\nare xkb key names (Return, Escape, Tab, BackSpace, Delete, Up,\nPage_Down, F5...).",
+  "params": [
+   {
+    "name": "keys",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "launch",
+  "doc": "Open an app by name (\"files\", \"chrome\", \"calculator\"...), optionally\nwith files/URLs; waits for its window and returns it, with its\ncontrols (refs) so you can act at once without a snapshot. A list of\napps opens them all at once.",
+  "params": [
+   {
+    "name": "app",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "args",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "wait",
+    "required": false,
+    "default": 10
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "layout",
+  "doc": "Named layouts: action = save (where every window is now, under\n`name`) | restore (put windows back; launch=true also opens apps that\nare missing) | list | delete. Windows are matched by app and title.",
+  "params": [
+   {
+    "name": "action",
+    "required": false,
+    "default": "list"
+   },
+   {
+    "name": "name",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "launch",
+    "required": false,
+    "default": false
+   }
+  ]
+ },
+ {
+  "name": "lock_screen",
+  "doc": "Lock the screen now (as Super+L): every window hides behind a\npassword panel until the user unlocks. You can't unlock it, and every\nother tool refuses while it's locked.",
+  "params": []
+ },
+ {
+  "name": "macro",
+  "doc": "Remember a working sequence of steps under a name and replay it\nlater in one call: action = save (name; steps as for 'do', or leave\nsteps out to save what was just done: the actions since the request\nbegan, controls by name) | run (name; args fill {0}, {1}... in the\nsteps) | show (name) | list | delete (name).",
+  "params": [
+   {
+    "name": "action",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "name",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "steps",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "args",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "mark",
+  "doc": "Start of a new request: `macro save` without steps takes the\nactions after the latest mark.",
+  "params": []
+ },
+ {
+  "name": "media",
+  "doc": "Control music/video players: play, pause, play-pause, next,\nprevious, stop, status.",
+  "params": [
+   {
+    "name": "command",
+    "required": false,
+    "default": "status"
+   }
+  ]
+ },
+ {
+  "name": "menu",
+  "doc": "Pick a menu entry by its path, e.g. \"File > Save As\" or\n\"Main Menu > Preferences\": each step is clicked, then the next is\nlooked for (menus open as they are clicked).",
+  "params": [
+   {
+    "name": "path",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "note",
+  "doc": "Notes pinned in the room, each its own small window: action add\n(text, title?) pins one in front of the user; list shows them; remove\n(id) puts one away; show brings them all in front of the user, side by\nside; append (id, or title words in `title`; text) adds a line to one. For things to keep in view: a to-do list, a phone number, a\nreminder.",
+  "params": [
+   {
+    "name": "action",
+    "required": false,
+    "default": "add"
+   },
+   {
+    "name": "text",
+    "required": false,
+    "default": ""
+   },
+   {
+    "name": "title",
+    "required": false,
+    "default": ""
+   },
+   {
+    "name": "id",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "notifications",
+  "doc": "Recent desktop notifications (newest last): app, title, text, time.",
+  "params": [
+   {
+    "name": "limit",
+    "required": false,
+    "default": 10
+   }
+  ]
+ },
+ {
+  "name": "notify",
+  "doc": "Show a notification to the user.",
+  "params": [
+   {
+    "name": "title",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "body",
+    "required": false,
+    "default": ""
+   }
+  ]
+ },
+ {
+  "name": "ocr",
+  "doc": "Read a window's text from its pixels, for apps that can't be read\notherwise (games, canvases, some Electron apps, remote desktops).\nEach line: text @ x,y (its center, in click_at coordinates). With\n`query`: only text containing it. About 0.5 s.",
+  "params": [
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "query",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "open",
+  "doc": "Open a file, folder or URL in its default app (a folder: the Files\napp). Waits for the window it lands in and returns it, so there's no\nneed to look again.",
+  "params": [
+   {
+    "name": "target",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "wait",
+    "required": false,
+    "default": 4
+   }
+  ]
+ },
+ {
+  "name": "overview",
+  "doc": "Every open window with a few lines of what it shows (text, not\ncontrols), in one call: for requests that name a window by its\ncontent (\"the one about invoices\", \"close the error\").",
+  "params": [
+   {
+    "name": "lines",
+    "required": false,
+    "default": 4
+   }
+  ]
+ },
+ {
+  "name": "read",
+  "doc": "The full text of an element (a document, a page, a long label), or\nof the whole focused window when no ref is given.",
+  "params": [
+   {
+    "name": "ref",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "max_chars",
+    "required": false,
+    "default": 20000
+   }
+  ]
+ },
+ {
+  "name": "right_click",
+  "doc": "Right-click an element (context menus).",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "screenshot",
+  "doc": "A picture, for when the text view isn't enough (images, canvases,\ngames). With `window` (id or app name): just that window, fast\n(~50 ms), its pixels matching click_at coordinates. Without: what the\nheadset shows (~2 s). Returns the file path.",
+  "params": [
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "path",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "scroll",
+  "doc": "Scroll a window (or the area under an element): amount in wheel\nsteps, positive = down, negative = up.",
+  "params": [
+   {
+    "name": "amount",
+    "required": false,
+    "default": 5
+   },
+   {
+    "name": "ref",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "scroll_to",
+  "doc": "Scroll so an element is on screen.",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "select",
+  "doc": "Select a list row, tab or option (without opening it).",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "set_text",
+  "doc": "Replace a text field's content in one step (faster and surer than\ntyping). submit=true presses Enter after.",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "text",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "submit",
+    "required": false,
+    "default": false
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "set_value",
+  "doc": "Set a slider or spin button to a number.",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "value",
+    "required": true,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "shell",
+  "doc": "Run a shell command and return its output (for anything files,\nsettings or command-line tools do faster than the GUI).",
+  "params": [
+   {
+    "name": "command",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "timeout",
+    "required": false,
+    "default": 30
+   }
+  ]
+ },
+ {
+  "name": "snapshot",
+  "doc": "A window's elements as text, each control with a ref like e12 to act\non (for a terminal: its screen text). window: id, app or title words\n(default: the focused one); query: only lines containing these words;\neverything: list unnamed parts too.",
+  "params": [
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "query",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "max_lines",
+    "required": false,
+    "default": 150
+   },
+   {
+    "name": "offset",
+    "required": false,
+    "default": 0
+   },
+   {
+    "name": "everything",
+    "required": false,
+    "default": false
+   }
+  ]
+ },
+ {
+  "name": "state",
+  "doc": "Everything at a glance: open windows, the focused one, layout, and\nthe focused window's elements. Start here.",
+  "params": []
+ },
+ {
+  "name": "toggle",
+  "doc": "Set a check box / switch / toggle to on or off (on=true/false), or\nflip it (no on). Does nothing if it is already right.",
+  "params": [
+   {
+    "name": "ref",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "on",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": true
+   }
+  ]
+ },
+ {
+  "name": "type",
+  "doc": "Type text into whatever has keyboard focus (any app, terminals\ntoo), or into `window` after focusing it. Use set_text for fields:\nit is faster.",
+  "params": [
+   {
+    "name": "text",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "observe",
+    "required": false,
+    "default": false
+   }
+  ]
+ },
+ {
+  "name": "undo",
+  "doc": "Put windows back where they were before the last window or arrange\ncall (place, resize, zoom, front, tile...). Repeat to go further back.",
+  "params": []
+ },
+ {
+  "name": "volume",
+  "doc": "Read or set the output volume: level 0-100, mute true/false.",
+  "params": [
+   {
+    "name": "level",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "mute",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "wait",
+  "doc": "Wait until something is true: text (appears in the focused window,\nor in `window`), window (an app/title opens), gone (a ref or text\ndisappears). Returns as soon as it holds.",
+  "params": [
+   {
+    "name": "text",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "gone",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "timeout",
+    "required": false,
+    "default": 10
+   }
+  ]
+ },
+ {
+  "name": "wait_text",
+  "doc": "Wait until `text` shows in a window's pixels (OCR), or with\ngone=true until it disappears: for games, installers, progress in\napps that can't be read. Checks about twice a second.",
+  "params": [
+   {
+    "name": "text",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "timeout",
+    "required": false,
+    "default": 15
+   },
+   {
+    "name": "gone",
+    "required": false,
+    "default": false
+   }
+  ]
+ },
+ {
+  "name": "watch",
+  "doc": "Tell the user later, in the background (returns at once): when\n`text` shows up in `window` (default: the focused one; terminals\ntoo), when `gone` text disappears, when a `window` opens, or after\n`minutes` (a reminder). `say` is what to tell them. action = add |\nlist | cancel (id). Use it for 'tell me when the download/build\nfinishes' and 'remind me in 10 minutes to ...'.",
+  "params": [
+   {
+    "name": "action",
+    "required": false,
+    "default": "add"
+   },
+   {
+    "name": "text",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "gone",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "minutes",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "say",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "id",
+    "required": false,
+    "default": null
+   }
+  ]
+ },
+ {
+  "name": "window",
+  "doc": "Manage a window: action = focus | front (bring in front of the user)\n| close | resize (width, height in pixels) | zoom (factor: 1.25 =\nbigger in space, same pixels) | place (angle: degrees right of where\nthe user faces, negative = left; up: meters above eye level;\ndistance: meters, ~1.2 normal; moved forward or back a little if it\nwould cut through another window, unless exact=true) | lock | unlock\n| fullscreen | unfullscreen (theatre: a big curved screen a couple of\nmeters out, the other windows stepping back behind it; for videos,\nslides, games). A locked window (the user pinned it with its padlock) never moves:\nplace and front leave it where it is.",
+  "params": [
+   {
+    "name": "action",
+    "required": true,
+    "default": null
+   },
+   {
+    "name": "window",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "width",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "height",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "angle",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "up",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "distance",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "factor",
+    "required": false,
+    "default": null
+   },
+   {
+    "name": "exact",
+    "required": false,
+    "default": false
+   }
+  ]
+ },
+ {
+  "name": "windows",
+  "doc": "Open windows: id, app, title, size in pixels, focus.",
+  "params": []
+ }
+]

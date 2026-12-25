@@ -1,0 +1,164 @@
+#!/usr/bin/python3
+"""zen-theme: Atrium's look, Vanta (dark) or Chalk (light).
+
+    zen-theme              the current look
+    zen-theme list         the looks
+    zen-theme set chalk    switch everything:
+        - the bar, Atrium and the agents, GTK 4 apps and terminals restyle on the
+          spot; older apps that are open keep theirs until they're opened again
+        - window frames in the headset
+        - the room: Vanta's room goes with Vanta and Chalk's with Chalk, if
+          you're in one of those two (other rooms stay as you chose them)
+
+    zen-theme set auto     what GNOME's settings say: light or dark (Settings >
+                           Appearance), contrast, fonts, text size
+    zen-theme apply        at login: makes the files match, and no more than that
+
+Only "set" writes GNOME's setting for light and dark, and leaves it as you chose.
+"""
+import contextlib
+import fcntl
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import atrium_theme  # noqa: E402
+
+CONTROL_FIFO = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+                            "zen-control")
+
+
+def send_control(command):
+    try:
+        fd = os.open(CONTROL_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fd, (command + "\n").encode())
+    finally:
+        os.close(fd)
+    return True
+
+
+def pair_environment(name):
+    """Vanta's room <-> Chalk's room, if the user is in one of those."""
+    tool = os.path.join(HERE, "zen-environment")
+    if not os.path.exists(tool):
+        return None
+    try:
+        now = subprocess.run([tool, "current"], capture_output=True, text=True,
+                             timeout=10).stdout.strip().split()[0]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+    if now in atrium_theme.THEMES and now != name:
+        subprocess.run([tool, "set", name], capture_output=True, timeout=30)
+        return name
+    return None
+
+
+def terminals():
+    """Open terminals take the new colours and text size (by the socket kitty.conf opens)."""
+    colors = os.path.join(atrium_theme.KITTY, "colors.conf")
+    with open(colors) as file:
+        size = next(line.split()[1] for line in file if line.startswith("font_size"))
+    for socket in glob.glob(os.path.join(os.path.dirname(CONTROL_FIFO), "kitty-*")):
+        for change in (("set-colors", "--all", "--configured", colors),
+                       ("set-font-size", "--all", size)):
+            subprocess.Popen(["kitty", "@", "--to", "unix:" + socket, *change],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def apply(name):
+    """Whether that changed anything for apps."""
+    if name != atrium_theme.current():
+        atrium_theme.set_current(name)  # first, so that css() maps right
+    changed = atrium_theme.write_gtk_theme()
+    if os.path.exists(atrium_theme.SEE_THROUGH_FILE) and os.path.getsize(atrium_theme.SEE_THROUGH_FILE):
+        changed |= atrium_theme.write_see_through(atrium_theme.read_see_through())
+    if atrium_theme.write_kitty() and shutil.which("kitty"):
+        terminals()
+    # the colours of text in Text Editor: apps look for them in your home folder
+    for scheme in glob.glob(os.path.join(atrium_theme.FORK, "theme", "gtksourceview", "*.xml")):
+        link = os.path.join(os.path.expanduser("~/.local/share/gtksourceview-5/styles"),
+                            os.path.basename(scheme))
+        if not os.path.lexists(link):
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(scheme, link)
+    return changed
+
+
+def switch(name):
+    from gi.repository import Gio, GLib
+    settings = Gio.Settings.new("org.gnome.desktop.interface")
+    yours = settings.get_user_value("color-scheme")  # None: never chosen
+    if name == "auto":
+        name = atrium_theme.current() if yours is None else \
+            "vanta" if yours.unpack() == "prefer-dark" else "chalk"
+    else:
+        yours = GLib.Variant("s", "prefer-dark" if atrium_theme.is_dark(name) else "prefer-light")
+    dark = atrium_theme.is_dark(name)
+    # the order matters: the theme's files first, then the setting the apps are watching
+    changed = apply(name)
+    send_control("theme " + ("dark" if dark else "light"))
+    try:
+        if changed and dark == (settings.get_string("color-scheme") == "prefer-dark"):
+            # Open GTK 4 apps read the theme again when light turns to dark or back. That
+            # has happened already (in Settings), so it goes there and back once more.
+            settings.set_string("color-scheme", "prefer-light" if dark else "prefer-dark")
+            settings.sync()
+            time.sleep(0.3)
+    finally:
+        if yours is None:
+            settings.reset("color-scheme")
+        elif yours != settings.get_user_value("color-scheme"):
+            settings.set_value("color-scheme", yours)
+        settings.sync()
+    if changed:
+        atrium_theme.set_current(name)  # touched again: Atrium's own parts reload now
+    return name
+
+
+@contextlib.contextmanager
+def alone():
+    """One zen-theme at a time."""
+    with open(os.path.join(os.path.dirname(CONTROL_FIFO), "zen-theme.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] == "current":
+        print(atrium_theme.current())
+        return 0
+    if argv[1] == "list":
+        now = atrium_theme.current()
+        for key, info in atrium_theme.THEMES.items():
+            mark = "*" if key == now else " "
+            print(f"{mark} {key:6} {info['title']:6} {info['about']}")
+        return 0
+    if argv[1] == "set" and len(argv) == 3:
+        name = argv[2].lower()
+        if name not in (*atrium_theme.THEMES, "auto"):
+            print(f"zen-theme: no look called {name!r}", file=sys.stderr)
+            return 1
+        with alone():
+            before = atrium_theme.current()
+            auto, name = name == "auto", switch(name)
+        room = None if auto and name == before else pair_environment(name)
+        print(f"{atrium_theme.THEMES[name]['title']}" + (f" (room: {room})" if room else ""))
+        return 0
+    if argv[1] == "apply":
+        with alone():
+            apply(atrium_theme.current())
+        return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

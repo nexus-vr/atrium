@@ -1,0 +1,7 @@
+#pragma once
+
+namespace zen::mirror::config {
+
+constexpr const char* APP_NAME = "${APP_NAME}";
+
+}  // namespace zen::mirror::config

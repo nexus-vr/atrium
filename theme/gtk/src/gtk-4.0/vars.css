@@ -1,0 +1,49 @@
+/* libadwaita 1.6+ reads these variables, not @define-color:
+   shadcn/ui default, neutral base, dark */
+/* Windows are see-through black (78%): the room shows faintly behind them,
+   text stays readable over another window. Only the window itself is tinted;
+   views, header bars and sidebars inside it are clear, so layers don't stack
+   up to solid. Popovers and dialogs stay solid, one step lighter than windows. */
+:root {
+  font-family: "Geist", sans-serif;  /* (not on "*": fixed-width text would lose its font) */
+  --window-bg-color: #0a0a0a;
+  --window-fg-color: #fafafa;
+  --view-bg-color: transparent;
+  --view-fg-color: #fafafa;
+  --headerbar-bg-color: transparent;
+  --headerbar-fg-color: #fafafa;
+  --headerbar-border-color: #262626;
+  --headerbar-backdrop-color: transparent;
+  --headerbar-shade-color: #262626;
+  --headerbar-darker-shade-color: #262626;
+  --sidebar-bg-color: rgb(255 255 255 / 3%);
+  --sidebar-fg-color: #fafafa;
+  --sidebar-backdrop-color: rgb(255 255 255 / 3%);
+  --sidebar-border-color: #262626;
+  --sidebar-shade-color: #262626;
+  --secondary-sidebar-bg-color: rgb(255 255 255 / 2%);
+  --secondary-sidebar-fg-color: #fafafa;
+  --secondary-sidebar-backdrop-color: rgb(255 255 255 / 2%);
+  --secondary-sidebar-border-color: #262626;
+  --secondary-sidebar-shade-color: #262626;
+  --card-bg-color: rgb(23 23 23 / 70%);
+  --card-fg-color: #fafafa;
+  --card-shade-color: #262626;
+  --dialog-bg-color: #1d1d1d;
+  --dialog-fg-color: #fafafa;
+  --popover-bg-color: #1d1d1d;
+  --popover-fg-color: #fafafa;
+  --popover-shade-color: #262626;
+  --thumbnail-bg-color: #171717;
+  --thumbnail-fg-color: #fafafa;
+  --accent-color: #fafafa;
+  --accent-bg-color: #fafafa;
+  --accent-fg-color: #171717;
+  --destructive-color: #ef4444;
+  --destructive-bg-color: #fda4af;
+  --destructive-fg-color: #1a1816;
+  --shade-color: rgb(0 0 0 / 30%);
+  --scrollbar-outline-color: #0a0a0a;
+  --border-color: #262626;
+}
+popover.background { font-family: "Geist", sans-serif; }  /* (libadwaita resets it there) */

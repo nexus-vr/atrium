@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""The on-screen keyboard, for controllers and hands.
+
+It opens under the window you type in when you click a text box, and goes when
+you leave it; the button on the bar opens it any time. Its keys are typed by
+zen-type as on a real keyboard, so they reach every app: terminals, password
+boxes, X11. It never takes the keyboard itself (Zen sees to that).
+
+    zen-keyboard                    runs hidden (hooks/session.d/30-keyboard)
+    zen-keyboard toggle|show|hide   from the bar
+
+What you type is never shown on it, kept or written anywhere.
+"""
+import json
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.dirname(HERE)
+sys.path[:0] = [HERE, os.path.join(HOME, "look")]
+import atrium_theme  # noqa: E402
+import layouts  # noqa: E402
+
+# While this is there, a click in a text box opens the keyboard (the Control Center, Display)
+OPENS = os.path.expanduser("~/.config/zen-desktop/keyboard-opens")
+APP_ID = "dev.atrium.Keyboard"
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+ZEN_TYPE = os.path.join(HOME, "zen-type", "zen-type")
+ICONS = "/usr/share/gnome-shell/gnome-shell-icons.gresource"
+
+# Zen shows it at 1450 pixels per meter, 0.9 m away: 60 cm wide
+WIDTH, PADDING, ROW, TOP_ROW, UNIT = 868, 10, 60, 52, 90  # UNIT: a number key, at most
+HOLD_MS = 400         # a key held this long shows its accents
+TWICE_MS = 400        # Shift pressed twice this fast stays on
+LEAVE_MS = 250        # the next text box may turn on before it goes
+SLOW_MS = 350         # apps that tell Zen about their text boxes have done so
+CLICKED_MS = 1500     # a text box that gets the keyboard this soon after a
+                      # click was clicked
+EMOJI_ROWS, EMOJI_COLUMNS = 3, 12
+
+NAMES = {"BackSpace": "Backspace", "Return": "Enter", "Escape": "Esc", "Delete": "Del",
+         "Left": "←", "Up": "↑", "Down": "↓", "Right": "→"}
+MODIFIERS = {"ctrl": "Ctrl", "alt": "Alt", "super": "Super"}
+SHIFTED = {"Left", "Right", "Up", "Down", "Home", "End", "Tab", "Return", "Delete"}
+TOP = ("Escape", "Tab", "ctrl", "alt", "super", "Home", "End",
+       "Left", "Up", "Down", "Right", "Delete")
+
+CSS = """
+window.keyboard { background-color: #0a0a0a; color: #fafafa; border: 1.5px solid #525252;
+  border-radius: 24px; font-family: "Geist", sans-serif; }
+.key { background-color: var(--fill); border: 1.5px solid transparent; border-radius: 12px;
+  font-size: 23px; transition: background-color 60ms linear; }
+.key.other { background-color: transparent; border-color: var(--line); color: #d4d4d4;
+  font-size: 15px; -gtk-icon-size: 22px; }
+.key.emoji { font-size: 30px; }
+.key.under { background-color: var(--fill-press); border-color: var(--line-strong); }
+.key.on, .key.down { background-color: var(--sky); border-color: rgba(26, 24, 22, 0.55); color: var(--on-pastel); }
+.choices { background-color: #0a0a0a; border: 1.5px solid #525252; border-radius: 16px; }
+"""
+
+
+def read(name):
+    try:
+        with open(os.path.join(RUNTIME, f"zen-{name}.json")) as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return {}
+
+
+class Typist:
+    """zen-type, staying: a key arrives in about a millisecond."""
+
+    def __init__(self):
+        self.process = None
+
+    def say(self, line):
+        for _ in range(2):  # it may have gone with an earlier Zen
+            if self.process is None:
+                self.process = subprocess.Popen([ZEN_TYPE, "--serve"], stdin=subprocess.PIPE)
+            try:
+                self.process.stdin.write((line + "\n").encode())
+                self.process.stdin.flush()
+                return
+            except OSError:
+                self.process.kill()
+                self.process.wait()
+                self.process = None
+
+
+class Key:
+    """strings: what it types, first the key itself, then its accents.
+    name: of a key without a character (BackSpace), or of a modifier.
+    action: levelSwitch, modifier, emoji, languageMenu, hide, page."""
+
+    def __init__(self, strings=(), name="", action="", value="", label="", icon="", css="other"):
+        self.strings, self.name, self.action, self.value = strings, name, action, value
+        text = label or NAMES.get(name) or MODIFIERS.get(name) or name or "".join(strings[:1])
+        if icon:
+            self.widget = Gtk.Image.new_from_icon_name(icon)
+        else:
+            self.widget = Gtk.Label(label=text.strip())
+        self.widget.set_tooltip_text(text if text != " " else "Space")
+        self.widget.set_has_tooltip(False)  # only its name, for tests and screen readers
+        self.widget.add_css_class("key")
+        if css:
+            self.widget.add_css_class(css)
+        self.place = (0, 0, 0, 0)
+
+    def put(self, board, x, y, width, height):
+        """The space it answers in; it is drawn a little smaller."""
+        self.place = (x, y, x + width, y + height)
+        self.widget.set_size_request(round(width) - 6, round(height) - 6)
+        board.put(self.widget, round(x) + 3, round(y) + 3)
+
+    def has(self, x, y):
+        left, top, right, bottom = self.place
+        return left <= x < right and top <= y < bottom
+
+    def look(self, css, on=True):
+        (self.widget.add_css_class if on else self.widget.remove_css_class)(css)
+
+
+def key_of(spec):
+    """A key of GNOME's layouts."""
+    action, icon = spec.get("action", ""), spec.get("iconName", "")
+    if action == "delete":
+        return Key(name="BackSpace", icon=icon)
+    if "keyval" in spec:
+        return Key(name=Gdk.keyval_name(int(spec["keyval"], 16)), icon=icon,
+                   label=spec.get("label", ""))
+    if action:
+        names = {"emoji": "Emoji", "languageMenu": "Language", "hide": "Hide", "levelSwitch": "Shift"}
+        return Key(action=action, value=spec.get("level", ""), icon=icon,
+                   label=spec.get("label") or names.get(action, action))
+    return Key(strings=spec["strings"], css="")
+
+
+class Keyboard(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Keyboard", resizable=False)
+        self.set_decorated(False)
+        self.add_css_class("keyboard")
+        self.add_css_class("raised")
+        self.board = Gtk.Fixed()
+        self.set_child(self.board)
+        self.typist = Typist()
+        self.kind, self.sources, self.current = "text", ["us"], 0
+        self.level, self.locked, self.modifiers = "default", False, []
+        self.shift_time = 0
+        self.emoji_page = None  # (group, page) while the emoji are open
+        self.emoji = []
+        self.keys, self.choices, self.tray = [], [], None
+        self.pressed = self.under = None
+        self.held = ""       # what "down" was said for
+        self.hold_timer = 0
+        self.build()
+
+        click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY)
+        click.connect("pressed", lambda _g, _n, x, y: self.press(x, y))
+        click.connect("released", lambda _g, _n, x, y: self.release(x, y))
+        click.connect("cancel", lambda *_: self.drop_press())
+        self.board.add_controller(click)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda _c, x, y: self.point(x, y))
+        motion.connect("motion", lambda _c, x, y: self.point(x, y))
+        motion.connect("leave", lambda *_: self.point(-1, -1))
+        self.board.add_controller(motion)
+        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL
+                                           | Gtk.EventControllerScrollFlags.DISCRETE)
+        scroll.connect("scroll", lambda _c, _x, y: self.turn_page(1 if y > 0 else -1) or True)
+        self.board.add_controller(scroll)
+        self.connect("close-request", lambda *_: self.leave() or True)
+
+    # --- the keys -----------------------------------------------------------------
+
+    def build(self):
+        """Puts the keys of the present level on the board."""
+        while child := self.board.get_first_child():
+            self.board.remove(child)
+        self.keys, self.choices, self.tray, self.under = [], [], None, None
+        self.pressed = None
+        if self.emoji_page:
+            rows = self.emoji_rows()
+        else:
+            self.levels = layouts.levels(self.sources[self.current], self.kind)
+            if self.level not in self.levels:
+                self.level = "default"
+            rows = [[(key_of(spec), spec) for spec in row] for row in self.levels[self.level][1]]
+        numbers = self.kind in layouts.KINDS and not self.emoji_page
+        if len(self.sources) < 2:
+            self.drop(rows, "languageMenu")
+        if numbers or self.kind == "password":
+            self.drop(rows, "emoji")
+        units = max(sum(s.get("width", 1) + s.get("leftOffset", 0) for _k, s in row) for row in rows)
+        unit = min(UNIT if numbers else WIDTH, (WIDTH - 2 * PADDING) / units)
+        y = PADDING
+        if not numbers:
+            y = self.top_row()
+        for row in rows:
+            x = PADDING
+            for key, spec in row:
+                x += spec.get("leftOffset", 0) * unit
+                width = spec.get("width", 1) * unit
+                key.put(self.board, x, y, width, spec.get("height", 1) * ROW)
+                self.keys.append(key)
+                x += width
+            y += ROW
+        for key in self.keys:
+            if key.name in self.modifiers:
+                key.look("on")
+            elif self.level == "shift" and key.value == "default" and isinstance(key.widget, Gtk.Image):
+                key.look("on")  # Shift
+                if self.locked:
+                    key.widget.set_from_icon_name("osk-caps-lock-symbolic")
+        self.board.set_size_request(round(2 * PADDING + units * unit), y + PADDING)
+        self.set_default_size(-1, -1)
+
+    @staticmethod
+    def drop(rows, action):
+        """Leaves a key out; the space bar gets its room."""
+        for row in rows:
+            for i, (key, spec) in enumerate(row):
+                if key.action != action:
+                    continue
+                space = next((s for k, s in row if k.strings[:1] == [" "]), None)
+                if space is not None:
+                    space["width"] = space.get("width", 1) + spec.get("width", 1)
+                del row[i]
+                break
+
+    def top_row(self):
+        if self.emoji_page:
+            keys = [Key(action="page", value=(i, 0), label=sign, css="emoji")
+                    for i, (sign, _all) in enumerate(self.emoji)]
+            keys[self.emoji_page[0]].look("on")
+        else:
+            keys = [Key(name=name, action="modifier" if name in MODIFIERS else "") for name in TOP]
+        width = (WIDTH - 2 * PADDING) / len(keys)
+        for i, key in enumerate(keys):
+            key.put(self.board, PADDING + i * width, PADDING, width, TOP_ROW)
+        self.keys += keys
+        return PADDING + TOP_ROW
+
+    def emoji_rows(self):
+        group, page = self.emoji_page
+        size = EMOJI_ROWS * EMOJI_COLUMNS
+        shown = self.emoji[group][1][page * size:(page + 1) * size]
+        rows = [[(Key(strings=one, css="emoji"), {}) for one in shown[i:i + EMOJI_COLUMNS]]
+                for i in range(0, size, EMOJI_COLUMNS)]
+        return rows + [[
+            (Key(action="emoji", label="ABC"), {"width": 2}),
+            (Key(action="page", value=-1, label="Previous", icon="go-previous-symbolic"), {"width": 3}),
+            (Key(action="page", value=1, label="Next", icon="go-next-symbolic"), {"width": 3}),
+            (Key(name="BackSpace", icon="osk-delete-symbolic"), {"width": 2}),
+            (Key(action="hide", label="Hide", icon="osk-hide-symbolic"), {"width": 2})]]
+
+    def turn_page(self, step):
+        if not self.emoji_page:
+            return
+        group, page = self.emoji_page
+        size = EMOJI_ROWS * EMOJI_COLUMNS
+        page += step
+        if page < 0:
+            group = (group - 1) % len(self.emoji)
+            page = (len(self.emoji[group][1]) - 1) // size
+        elif page * size >= len(self.emoji[group][1]):
+            group, page = (group + 1) % len(self.emoji), 0
+        self.emoji_page = (group, page)
+        self.build()
+
+    def set_level(self, level, locked=False):
+        if (level, locked) != (self.level, self.locked):
+            self.level, self.locked = level, locked
+            self.build()
+
+    # --- pointing and pressing ------------------------------------------------------
+
+    def key_at(self, x, y):
+        if self.tray:  # the accents lie over the keys
+            return next((k for k in self.choices if k.has(x, y)), None)
+        return next((k for k in self.keys if k.has(x, y)), None)
+
+    def point(self, x, y):
+        key = self.key_at(x, y)
+        if key is self.under:
+            return
+        if self.under:
+            self.under.look("under", False)
+        if key:
+            key.look("under")
+        self.under = key
+
+    def press(self, x, y):
+        key = self.key_at(x, y)
+        if self.tray and key is None:
+            self.close_choices()
+            return
+        self.pressed = key
+        if key is None:
+            return
+        key.look("down")
+        if key.action:
+            self.act(key)
+        elif key.name:
+            shift = ["shift"] if self.level == "shift" and key.name in SHIFTED else []
+            self.held = "+".join([*self.modifiers, *shift, key.name])
+            self.typist.say(f"down {self.held}")
+        elif len(key.strings) > 1 and not self.tray:
+            self.hold_timer = GLib.timeout_add(HOLD_MS, self.open_choices, key)
+
+    def release(self, x, y):
+        key, self.pressed = self.pressed, None
+        if self.hold_timer:
+            GLib.source_remove(self.hold_timer)
+            self.hold_timer = 0
+        if self.held:
+            self.typist.say(f"up {self.held}")
+            self.held = ""
+            self.done()
+        if key is None:
+            return
+        key.look("down", False)
+        if self.tray and key not in self.choices:
+            key = self.key_at(x, y)  # slid onto one of them; else they stay
+        if key and key.strings:
+            self.type(key.strings[0])
+
+    def drop_press(self):
+        """Let go without a key: the keyboard goes, or its press was lost."""
+        if self.pressed:
+            self.pressed.strings = ()
+        self.release(-1, -1)
+
+    def type(self, text):
+        self.close_choices()
+        if self.modifiers:
+            shift = ["shift"] if self.level == "shift" else []
+            name = "plus" if text == "+" else "space" if text == " " else text
+            self.typist.say("press " + "+".join([*self.modifiers, *shift, name]))
+        else:
+            self.typist.say(f"text {text}")
+        self.done()
+
+    def done(self):
+        """Modifiers, and Shift unless it is locked, are for one key."""
+        again = bool(self.modifiers)
+        self.modifiers = []
+        if self.levels[self.level][0] == "latched" and not self.locked:
+            self.level, again = "default", True
+        if again:
+            self.build()
+
+    def act(self, key):
+        now = GLib.get_monotonic_time() / 1000
+        if key.action == "levelSwitch":
+            twice = now - self.shift_time < TWICE_MS
+            self.shift_time = now if key.value == "shift" else 0
+            if key.value == "default" and self.level == "shift" and not self.locked and twice:
+                self.set_level("shift", locked=True)
+            else:
+                self.set_level(key.value)
+        elif key.action == "modifier":
+            if key.name in self.modifiers:
+                self.modifiers.remove(key.name)
+            else:
+                self.modifiers.append(key.name)
+            key.look("on", key.name in self.modifiers)
+        elif key.action == "emoji":
+            self.emoji = self.emoji or layouts.emoji()
+            self.emoji_page = None if self.emoji_page else (0, 0)
+            self.build()
+        elif key.action == "page":
+            if isinstance(key.value, int):
+                self.turn_page(key.value)
+            else:
+                self.emoji_page = key.value
+                self.build()
+        elif key.action == "languageMenu":
+            subprocess.Popen([os.path.join(HOME, "shell", "zen-shell"), "input-next"])
+        elif key.action == "hide":
+            self.leave()
+
+    def open_choices(self, key):
+        """The accents of a key, above it: slide onto one and let go, or let
+        go and pick one."""
+        self.hold_timer = 0
+        strings = key.strings[1:] if len(key.strings) > 2 else key.strings
+        size = min(58, (WIDTH - 2 * PADDING) / len(strings))
+        width, height = size * len(strings) + 6, 58
+        left, top, right, bottom = key.place
+        x = max(4, min((left + right - width) / 2, self.board.get_width() - width - 4))
+        y = top - height if top - height >= 0 else bottom
+        self.tray = Gtk.Box(width_request=round(width), height_request=height)
+        self.tray.add_css_class("choices")
+        self.board.put(self.tray, round(x), round(y))
+        for i, text in enumerate(strings):
+            choice = Key(strings=[text], css="emoji" if self.emoji_page else "")
+            choice.put(self.board, x + 3 + i * size, y + 3, size, height - 6)
+            self.choices.append(choice)
+        self.point(-1, -1)
+        return GLib.SOURCE_REMOVE
+
+    def close_choices(self):
+        if self.tray:
+            for widget in (self.tray, *(c.widget for c in self.choices)):
+                self.board.remove(widget)
+            self.tray, self.choices, self.under = None, [], None
+
+    # --- coming and going -------------------------------------------------------------
+
+    def come(self, kind=None):
+        """Opens with the keys for that kind of text box."""
+        fresh = not self.get_visible()
+        kind = kind or "text"
+        if fresh:
+            self.level, self.locked, self.modifiers, self.emoji_page = "default", False, [], None
+        if fresh or kind != self.kind:
+            self.kind = kind
+            self.build()
+        if fresh:
+            self.present()
+
+    def leave(self):
+        self.drop_press()
+        self.close_choices()
+        self.set_visible(False)
+
+    def set_sources(self, sources, current):
+        if (sources, current) != (self.sources, self.current):
+            self.sources, self.current = sources, current
+            self.build()
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.keyboard = self.focus = None
+        self.state = {}
+        self.by_itself = False  # it opened for a text box and goes with it
+        self.clicked = 0
+        self.timers = {}
+        for name in ("toggle", "show", "hide"):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda a, _p: self.asked(a.get_name()))
+            self.add_action(action)
+
+    def do_startup(self):
+        self.state = read("text-input")  # what was before doesn't count
+        Gtk.Application.do_startup(self)
+        self.hold()
+        atrium_theme.use_css(CSS)
+        Gio.resources_register(Gio.Resource.load(ICONS))
+        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_resource_path(
+            "/org/gnome/shell/icons")
+        self.keyboard = Keyboard(self)
+        self.settings = Gio.Settings.new("org.gnome.desktop.a11y.applications")
+        self.watch("layouts", self.new_layouts)
+        self.watch("text-input", self.new_state)
+        from focus import Focus
+        self.focus = Focus(self.new_focus)
+
+    def do_activate(self):
+        pass
+
+    def watch(self, name, changed):
+        """Calls back when Zen or the desktop service has written it anew."""
+        path = os.path.join(RUNTIME, f"zen-{name}.json")
+        monitor = Gio.File.new_for_path(path).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        monitor.connect("changed", lambda _m, _f, _o, event: changed()
+                        if event in (Gio.FileMonitorEvent.RENAMED, Gio.FileMonitorEvent.MOVED_IN,
+                                     Gio.FileMonitorEvent.CHANGES_DONE_HINT) else None)
+        setattr(self, f"_{name}_monitor", monitor)
+        changed()
+
+    def later(self, name, milliseconds, function=None):
+        """At most one of a name waits; without a function, none does."""
+        if self.timers.get(name):
+            GLib.source_remove(self.timers[name])
+        self.timers[name] = 0
+        if function:
+            def now():
+                self.timers[name] = 0
+                function()
+                return GLib.SOURCE_REMOVE
+            self.timers[name] = GLib.timeout_add(milliseconds, now)
+
+    def new_layouts(self):
+        found = read("layouts")
+        sources = [layout["id"] for layout in found.get("layouts", ())]
+        if sources:
+            self.keyboard.set_sources(sources, min(found.get("current", 0), len(sources) - 1))
+
+    # --- when to open -------------------------------------------------------------------
+
+    def asked(self, what):
+        """By the button on the bar."""
+        if what == "toggle":
+            what = "hide" if self.keyboard.get_visible() else "show"
+        self.later("leave", 0)
+        if what == "hide":
+            self.keyboard.leave()
+        else:
+            self.by_itself = False
+            self.keyboard.come(self.state.get("active") and self.state["kind"])
+
+    def window(self, window_id):
+        return next((w for w in read("windows") or () if w["id"] == window_id), {})
+
+    def may_open(self):
+        """For a click in a text box. Off at first: then only its button on the bar opens it."""
+        return self.keyboard.get_visible() or os.path.exists(OPENS) \
+            or self.settings.get_boolean("screen-keyboard-enabled")
+
+    def come(self, kind):
+        if self.window(self.state.get("window")).get("app_id") == "dev.atrium.Lock":
+            return  # it has keys of its own
+        self.later("leave", 0)
+        self.by_itself = self.by_itself or not self.keyboard.get_visible()
+        self.keyboard.come(kind)
+
+    def new_state(self):
+        """Zen has seen a click, or a text box came or went."""
+        old, self.state = self.state, read("text-input") or self.state
+        new, visible = self.state, self.keyboard.get_visible()
+        always = self.settings.get_boolean("screen-keyboard-enabled")
+        if new.get("click") != old.get("click"):
+            self.clicked = GLib.get_monotonic_time() / 1000
+            self.later("slow", SLOW_MS, self.look_closer)
+        if new.get("active"):
+            if self.may_open() and new["asked"] != old.get("asked", new["asked"]) or always and not old.get("active"):
+                self.come(new["kind"])
+            elif visible:
+                self.come(new["kind"])  # another kind of box, or back again
+        elif visible and self.by_itself and (old.get("active") or new.get("window") != old.get("window")):
+            self.later("leave", LEAVE_MS, self.keyboard.leave)
+        if visible and self.by_itself and new.get("keys") and not always:
+            self.keyboard.leave()  # a real keyboard is in use
+
+    def look_closer(self):
+        """A click that no app answered: was it in a text box all the same?"""
+        new = self.state
+        if new.get("active") or not new.get("clicked") or new["window"] != new["clicked"]:
+            return
+        window = self.window(new["clicked"])
+        try:
+            kind = self.focus.at(window.get("x11_pid") or window.get("pid"), *new["at"])
+        except GLib.Error:
+            return
+        if kind:
+            if self.may_open():
+                self.come(kind)
+        elif self.keyboard.get_visible() and self.by_itself:
+            self.keyboard.leave()
+
+    def new_focus(self, kind):
+        """The accessibility interface says where the keyboard went."""
+        if self.state.get("active"):
+            return
+        if kind and GLib.get_monotonic_time() / 1000 - self.clicked < CLICKED_MS \
+                and not self.state.get("keys") and self.may_open():
+            self.come(kind)
+        elif not kind and self.keyboard.get_visible() and self.by_itself:
+            self.later("leave", LEAVE_MS, self.keyboard.leave)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+            APP_ID, "/dev/atrium/Keyboard", "org.gtk.Actions", "Activate",
+            GLib.Variant("(sava{sv})", (sys.argv[1], [], {})), None,
+            Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+    else:
+        sys.exit(App().run([]))

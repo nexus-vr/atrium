@@ -1,0 +1,465 @@
+#!/usr/bin/python3
+"""The desktop, a shelf on the wall behind your windows (Zen hangs it there): your wallpaper, and
+on it what Ubuntu's desktop shows: the files in your desktop folder, your home folder, the trash
+and drives, as set in Settings > Ubuntu Desktop. Hidden until you switch it on: the Control Center,
+Display, or the menu for empty space.
+
+A click selects, a double click opens, a right click (stick press) has the rest. The files stay
+where they are; what you do to them is done by Files. Where a window is in front of it, the shelf
+is not there: you can see through windows, and what is in them must stay easy to read. The menu
+for empty space, here and in the room, is shell/parts/desk.py; with "Hide the desktop" there,
+this shelf is gone.
+"""
+import json
+import math
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+os.environ["GDK_DEBUG"] = ",".join(filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[1:1] = [os.path.join(os.path.dirname(HERE), folder) for folder in ("shell", "look", "session")]
+
+import atrium_theme  # noqa: E402
+import files  # noqa: E402
+from common import (HOME, RUNTIME, Gdk, Gio, GLib, Gtk, notify, open_app, spawn,  # noqa: E402
+                    windows)
+import gi  # noqa: E402
+
+gi.require_version("GnomeBG", "4.0")
+gi.require_version("GnomeDesktop", "4.0")
+from gi.repository import GdkPixbuf, GnomeBG, GnomeDesktop, Graphene, Gsk, Pango  # noqa: E402
+
+WIDTH, HEIGHT = 660, 412  # 1.2 m wide, as far away as Zen hangs it (zns/panels.c)
+AROUND, SOFT = 44, 24  # how far around a window the shelf is gone (your head moves), and its edge
+ATTRIBUTES = "standard::*,time::modified,access::can-execute,unix::mode,metadata::trusted"
+SIZES = {"tiny": 36, "small": 48, "standard": 64, "large": 96}
+MOVE, COPY = Gdk.DragAction.MOVE, Gdk.DragAction.COPY
+CSS = """
+window.desk { background: transparent; }
+.desk-shelf { border-radius: 24px; }
+gridview.desk { background: transparent; padding: 10px; }
+gridview.desk > child { background: transparent; border-radius: 14px; padding: 8px 4px; }
+gridview.desk > child:hover { background-color: alpha(white, 0.16); }
+gridview.desk > child:selected { background-color: alpha(white, 0.32); }
+.desk-name { color: white; font-size: 13px; font-weight: 500;
+  text-shadow: 0 1px 2px black, 0 0 5px rgba(0, 0, 0, 0.7); }
+/*@contrast .desk-name { background-color: black; text-shadow: none; } @*/
+"""
+
+
+def of(info):
+    """The file."""
+    return info.get_attribute_object("standard::file")
+
+
+def is_starter(info):
+    return info.get_content_type() == "application/x-desktop"
+
+
+def may_start(info):
+    """You allowed it, and nobody else can change it."""
+    return (info.get_attribute_as_string("metadata::trusted") == "true"
+            and info.get_attribute_boolean("access::can-execute")
+            and not info.get_attribute_uint32("unix::mode") & 0o002)
+
+
+def pop_up(popover, box, x=None, y=None):
+    popover.set_parent(box)
+    if x is not None:
+        spot = Gdk.Rectangle()
+        spot.x, spot.y, spot.width, spot.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(spot)
+    popover.connect("closed", lambda *_: GLib.idle_add(popover.unparent))
+    popover.popup()
+
+
+def seen(window, eyes):
+    """How far away a window is, in meters; in radians its middle, to the right and up, and half
+    its width and height."""
+    x, y, z = (a - b for a, b in zip(window["center"], eyes))
+    away, meter = math.hypot(x, y, z), window["pixel_per_meter"]
+    return (away, math.atan2(x, -z), math.atan2(y, math.hypot(x, z)),
+            window["width"] / 2 / meter / away, window["height"] / 2 / meter / away)
+
+
+class Shelf(Gtk.Overlay):
+    """With holes where windows are in front of it."""
+    holes = ()
+
+    def cut(self, holes):
+        if holes != self.holes:
+            self.holes = holes
+            self.queue_draw()
+
+    def do_snapshot(self, snapshot):
+        if self.holes:
+            snapshot.push_mask(Gsk.MaskMode.INVERTED_ALPHA)
+            snapshot.push_blur(SOFT)
+            for x, y, width, height in self.holes:
+                snapshot.append_color(Gdk.RGBA(alpha=1), Graphene.Rect().init(x, y, width, height))
+            snapshot.pop()
+            snapshot.pop()
+        Gtk.Overlay.do_snapshot(self, snapshot)
+        if self.holes:
+            snapshot.pop()
+
+
+class Desk(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Desktop", decorated=False, resizable=False)
+        self.add_css_class("desk")
+        self.wallpaper = Gtk.Picture(content_fit=Gtk.ContentFit.FILL)
+        self.thumbnails = GnomeDesktop.DesktopThumbnailFactory.new(
+            GnomeDesktop.DesktopThumbnailSize.LARGE)
+        self.worker = ThreadPoolExecutor(1)  # makes thumbnails
+        self.trash_folder, self.trash_icon = Gio.File.new_for_uri("trash:///"), "user-trash"
+
+        # home, trash and drives; then the folder's files by name
+        self.places = Gio.ListStore(item_type=Gio.FileInfo)
+        listing = Gtk.DirectoryList.new(ATTRIBUTES, files.FOLDER)
+        seen = Gtk.FilterListModel.new(listing, Gtk.CustomFilter.new(
+            lambda info: not (info.get_is_hidden() or info.get_is_backup())))
+        both = Gio.ListStore(item_type=Gio.ListModel)
+        both.append(self.places)
+        both.append(Gtk.SortListModel.new(seen, Gtk.StringSorter.new(
+            Gtk.ClosureExpression.new(str, lambda info: info.get_display_name(), None))))
+        self.model = Gtk.MultiSelection.new(Gtk.FlattenListModel.new(both))
+
+        cells = Gtk.SignalListItemFactory()
+        cells.connect("setup", self.make)
+        cells.connect("bind", self.fill)
+        self.grid = Gtk.GridView(model=self.model, factory=cells, min_columns=3, max_columns=9,
+                                 enable_rubberband=True)
+        self.grid.add_css_class("desk")
+        self.grid.connect("activate", lambda _grid, at: self.open(self.model.get_item(at)))
+        beside = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        beside.connect("pressed", lambda *_: spawn(f"{HOME}/hooks/shortcut", "desktop-menu"))
+        self.grid.add_controller(beside)
+        drop = Gtk.DropTarget.new(Gdk.FileList, MOVE | COPY)
+        drop.connect("drop", self.dropped)
+        self.grid.add_controller(drop)
+        self.shelf = Shelf(child=self.wallpaper, overflow=Gtk.Overflow.HIDDEN)
+        self.shelf.add_css_class("desk-shelf")
+        self.shelf.set_size_request(WIDTH, HEIGHT)
+        self.shelf.add_overlay(Gtk.ScrolledWindow(child=self.grid,
+                                                  hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.set_child(self.shelf)
+
+        for name, keys, run in (
+                ("open", "", lambda: [self.open(info) for info in self.picked()]),
+                ("cut", "<Control>x", lambda: self.take("cut")),
+                ("copy", "<Control>c", lambda: self.take("copy")),
+                ("paste", "<Control>v", lambda: files.paste(self.get_clipboard())),
+                ("undo", "<Control>z", lambda: files.files("Undo")),
+                ("rename", "F2", self.rename),
+                ("trash", "Delete", lambda: files.files("TrashURIs", "as", self.uris())),
+                ("empty", "", lambda: files.files("EmptyTrash", "b", True)),
+                ("allow", "", self.allow),
+                ("properties", "<Alt>Return",
+                 lambda: files.properties([of(info).get_uri() for info in self.picked()]))):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_, run=run: run())
+            self.add_action(action)
+            app.set_accels_for_action("win." + name, [keys] if keys else [])
+
+        self.waiting, self.picture = 0, GnomeBG.BG()
+        self.background = Gio.Settings.new("org.gnome.desktop.background")
+        self.interface = Gio.Settings.new("org.gnome.desktop.interface")
+        self.background.connect("changed", self.wallpaper_set)
+        self.interface.connect("changed::color-scheme", self.wallpaper_set)
+        self.load()
+        self.paint()
+        self.picture.connect("changed", self.paint)  # other settings, or the file has changed
+
+        ding = "org.gnome.shell.extensions.ding"
+        self.icons = Gio.Settings.new(ding) \
+            if Gio.SettingsSchemaSource.get_default().lookup(ding, True) else None
+        self.volumes = Gio.VolumeMonitor.get()
+        self.trash = self.trash_folder.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+        self.trash.connect("changed", self.look_in_trash)
+        for signal in ("mount-added", "mount-removed"):
+            self.volumes.connect(signal, self.show_places)
+        if self.icons:
+            self.icons.connect("changed", self.show_places)
+        self.show_places()
+        self.look_in_trash()
+        self.room = [Gio.File.new_for_path(os.path.join(RUNTIME, name)).monitor_file(
+            Gio.FileMonitorFlags.WATCH_MOVES, None) for name in ("zen-windows.json", "zen-shell.json")]
+        for changes in self.room:
+            changes.connect("changed", self.look_around)
+        self.look_around()
+
+    def look_around(self, *_):
+        """Which windows are in front of the shelf, as you see it from where you are."""
+        try:
+            with open(os.path.join(RUNTIME, "zen-shell.json")) as state:
+                room = json.load(state)
+        except (OSError, ValueError):
+            return
+        shown = [window for window in windows() if window["placed"] and not window["minimized"]
+                 and (window["sticky"] or window["workspace"] == room["workspace"])]
+        me = next((window for window in shown if window["app_id"] == "dev.atrium.Desk"), None)
+        if me is None:
+            return
+        far, right, up, _, _ = seen(me, room["head"])
+        radian = far * me["pixel_per_meter"]  # in pixels of the shelf
+        holes = []
+        for window in shown:
+            away, x, y, half_width, half_height = seen(window, room["head"])
+            if away < far and window["kind"] not in ("bar", "panel"):  # (Atrium's boxes are solid)
+                x = WIDTH / 2 + math.remainder(x - right, math.tau) * radian
+                y = HEIGHT / 2 - (y - up) * radian
+                wide, high = half_width * radian + AROUND, half_height * radian + AROUND
+                if abs(x - WIDTH / 2) < WIDTH / 2 + wide and abs(y - HEIGHT / 2) < HEIGHT / 2 + high:
+                    holes.append([round(v / 4) * 4 for v in (x - wide, y - high, 2 * wide, 2 * high)])
+        self.shelf.cut(holes)
+
+    # --- the wallpaper --------------------------------------------------------------
+
+    def wallpaper_set(self, *_):
+        """Soon: several settings change at a time."""
+        if self.waiting:
+            GLib.source_remove(self.waiting)
+        self.waiting = GLib.timeout_add(500, self.load)
+
+    def load(self):
+        self.waiting = 0
+        self.picture.load_from_preferences(self.background)
+        dark = Gio.File.new_for_uri(self.background.get_string("picture-uri-dark")).get_path()
+        if atrium_theme.is_dark() and dark:
+            self.picture.set_filename(dark)
+
+    def paint(self, *_):
+        sharp = self.get_scale_factor()
+        pixels = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8,
+                                      WIDTH * sharp, HEIGHT * sharp)
+        self.picture.draw(pixels)
+        self.wallpaper.set_paintable(Gdk.Texture.new_for_pixbuf(pixels))
+
+    # --- what is on it --------------------------------------------------------------
+
+    def show_places(self, *_):
+        def shown(key):
+            return self.icons is None or self.icons.get_boolean(key)
+
+        def place(file, name, icon):
+            info = Gio.FileInfo()
+            info.set_attribute_object("standard::file", file)
+            info.set_display_name(name)
+            info.set_icon(icon)
+            info.set_content_type("inode/directory")
+            return info
+        there = []
+        if shown("show-home"):
+            there.append(place(Gio.File.new_for_path(GLib.get_home_dir()), "Home",
+                               Gio.ThemedIcon.new("user-home")))
+        if shown("show-trash"):
+            there.append(place(self.trash_folder, "Trash", Gio.ThemedIcon.new(self.trash_icon)))
+        for mount in self.volumes.get_mounts():
+            kind = "show-volumes" if mount.get_volume() or mount.get_drive() \
+                else "show-network-volumes"
+            if shown(kind) and not mount.is_shadowed():
+                there.append(place(mount.get_default_location(), mount.get_name(),
+                                   mount.get_icon()))
+        self.places.splice(0, self.places.get_n_items(), there)
+
+    def look_in_trash(self, *_):
+        def seen(folder, result):
+            try:
+                full = folder.query_info_finish(result).get_attribute_uint32("trash::item-count")
+            except GLib.Error:
+                return
+            icon = "user-trash-full" if full else "user-trash"
+            if icon != self.trash_icon:
+                self.trash_icon = icon
+                self.show_places()
+        self.trash_folder.query_info_async("trash::item-count", Gio.FileQueryInfoFlags.NONE,
+                                           GLib.PRIORITY_DEFAULT, None, seen)
+
+    def make(self, _cells, cell):
+        name = Gtk.Label(wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=2, max_width_chars=12,
+                         ellipsize=Pango.EllipsizeMode.END, justify=Gtk.Justification.CENTER)
+        name.add_css_class("desk-name")
+        plain = Pango.AttrList()
+        plain.insert(Pango.attr_insert_hyphens_new(False))
+        name.set_attributes(plain)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.append(Gtk.Image())
+        box.append(name)
+        press = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        press.connect("pressed", self.menu, cell)
+        box.add_controller(press)
+        drag = Gtk.DragSource(actions=MOVE | COPY)
+        drag.connect("prepare", self.dragged, cell)
+        box.add_controller(drag)
+        box.cell = cell
+        cell.set_child(box)
+
+    def fill(self, _cells, cell):
+        info, box = cell.get_item(), cell.get_child()
+        picture, name = box.get_first_child(), box.get_last_child()
+        size = SIZES[self.icons.get_string("icon-size")] if self.icons else 64
+        picture.set_pixel_size(size)
+        app = Gio.DesktopAppInfo.new_from_filename(of(info).get_path()) \
+            if is_starter(info) and may_start(info) else None
+        name.set_text(app.get_display_name() if app else info.get_display_name())
+        picture.set_from_gicon(app and app.get_icon() or info.get_icon())
+        uri, changed = of(info).get_uri(), info.get_attribute_uint64("time::modified")
+        made = self.thumbnails.lookup(uri, changed)
+        if made:
+            picture.set_from_file(made)
+        elif self.thumbnails.can_thumbnail(uri, info.get_content_type() or "", changed):
+            def make():
+                try:
+                    pixels = self.thumbnails.generate_thumbnail(uri, info.get_content_type(), None)
+                    self.thumbnails.save_thumbnail(pixels, uri, changed, None)
+                except GLib.Error:
+                    self.thumbnails.create_failed_thumbnail(uri, changed, None)  # not again
+                    return
+                GLib.idle_add(lambda: cell.get_item() is info and self.fill(None, cell))
+            self.worker.submit(make)
+
+    # --- what you do with it ----------------------------------------------------------
+
+    def picked(self):
+        marked = self.model.get_selection()
+        return [self.model.get_item(marked.get_nth(i)) for i in range(marked.get_size())]
+
+    def uris(self):
+        """Of the picked ones that are in the folder (not of home, trash and drives)."""
+        return [of(info).get_uri() for info in self.picked() if of(info).has_parent(files.FOLDER)]
+
+    def menu(self, press, _count, x, y, cell):
+        press.set_state(Gtk.EventSequenceState.CLAIMED)
+        info, at = cell.get_item(), cell.get_position()
+        self.grid.scroll_to(at, Gtk.ListScrollFlags.FOCUS if self.model.is_selected(at)
+                            else Gtk.ListScrollFlags.FOCUS | Gtk.ListScrollFlags.SELECT, None)
+        parts = [[("Open", "open")]]
+        if self.uris():
+            parts += [[("Cut", "cut"), ("Copy", "copy")],
+                      [("Rename…", "rename"), ("Move to trash", "trash")]]
+        if is_starter(info):
+            parts.append([("Don't allow starting" if may_start(info) else "Allow starting",
+                           "allow")])
+        if of(info).equal(self.trash_folder):
+            parts.append([("Empty trash…", "empty")])
+        parts.append([("Properties", "properties")])
+        menu = Gio.Menu()
+        for part in parts:
+            section = Gio.Menu()
+            for name, action in part:
+                section.append(name, "win." + action)
+            menu.append_section(None, section)
+        pop_up(Gtk.PopoverMenu.new_from_model(menu), cell.get_child(), x, y)
+
+    def open(self, info):
+        if not is_starter(info):
+            open_app(of(info).get_uri())
+        elif may_start(info):
+            spawn("gio", "launch", of(info).get_path())
+        else:
+            notify(f"{info.get_display_name()} may not start programs",
+                   "If you trust it: right-click it, then Allow starting.", "dialog-warning-symbolic")
+
+    def allow(self):
+        info = self.picked()[0]
+        file, allowed = of(info), may_start(info)
+        file.set_attribute_string("metadata::trusted", "false" if allowed else "true",
+                                  Gio.FileQueryInfoFlags.NONE, None)
+        mode = info.get_attribute_uint32("unix::mode")
+        file.set_attribute_uint32("unix::mode", mode & ~0o111 if allowed else mode | 0o100,
+                                  Gio.FileQueryInfoFlags.NONE, None)  # which the list notices
+
+    def take(self, how):
+        uris = self.uris()
+        if uris:
+            self.get_clipboard().set_content(Gdk.ContentProvider.new_union([
+                Gdk.ContentProvider.new_for_bytes(kind, GLib.Bytes.new(text.encode()))
+                for kind, text in ((files.COPIED, "\n".join([how, *uris])),
+                                   ("text/uri-list", "".join(uri + "\r\n" for uri in uris)))]))
+
+    def rename(self):
+        if len(self.uris()) != 1:
+            return
+        info = self.picked()[0]
+        old = info.get_edit_name()
+        entry = Gtk.Entry(text=old, width_chars=24)
+        button = Gtk.Button(label="Rename")
+        button.add_css_class("suggested-action")
+        box = Gtk.Box(spacing=8)
+        box.append(entry)
+        box.append(button)
+        popover = Gtk.Popover(child=box)
+
+        def done(*_):
+            popover.popdown()
+            if entry.get_text() not in ("", old):
+                files.files("RenameURI", "ss", of(info).get_uri(), entry.get_text())
+        entry.connect("activate", done)
+        button.connect("clicked", done)
+        pop_up(popover, self.grid.get_focus_child().get_first_child())
+        entry.grab_focus()
+        entry.select_region(0, len(os.path.splitext(old)[0]))
+
+    # --- dragging -----------------------------------------------------------------------
+
+    def dragged(self, drag, _x, _y, cell):
+        if not self.model.is_selected(cell.get_position()):
+            self.model.select_item(cell.get_position(), True)
+        uris = self.uris()
+        if not uris:
+            return None
+        drag.set_icon(cell.get_child().get_first_child().get_paintable()
+                      or Gtk.WidgetPaintable.new(cell.get_child().get_first_child()), 0, 0)
+        return Gdk.ContentProvider.new_for_value(
+            Gdk.FileList.new_from_list([Gio.File.new_for_uri(uri) for uri in uris]))
+
+    def dropped(self, _drop, value, x, y):
+        """On a folder: into it. On the trash: there. Else onto the desktop. Moved, as Files does
+        it, or copied if it comes from another disk."""
+        over = self.grid.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while over and not hasattr(over, "cell"):
+            over = over.get_parent()
+        info = over and over.cell.get_item()
+        to = of(info) if info and info.get_content_type() == "inode/directory" else files.FOLDER
+        sources = [file for file in value.get_files() if not (file.has_parent(to) or file.equal(to))]
+        if to.equal(self.trash_folder):
+            files.files("TrashURIs", "as", [file.get_uri() for file in sources])
+            return True
+
+        def disk(file):
+            try:
+                return file.query_info("id::filesystem", Gio.FileQueryInfoFlags.NONE,
+                                       None).get_attribute_string("id::filesystem")
+            except GLib.Error:
+                return None  # on the web, say
+        for how, uris in (
+                ("MoveURIs", [file.get_uri() for file in sources if disk(file) == disk(to)]),
+                ("CopyURIs", [file.get_uri() for file in sources if disk(file) != disk(to)])):
+            if uris:
+                files.files(how, "ass", uris, to.get_uri())
+        return True
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.atrium.Desk")
+        self.desk = None
+
+    def do_activate(self):
+        if self.desk is None:
+            self.hold()
+            atrium_theme.use_css(CSS)
+            self.desk = Desk(self)
+            self.wanted = Gio.File.new_for_path(files.SHOWN).monitor_file(
+                Gio.FileMonitorFlags.NONE, None)
+            self.wanted.connect("changed", lambda *_: self.show())
+        self.show()
+
+    def show(self):
+        self.desk.set_visible(os.path.exists(files.SHOWN))
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv[:1]))

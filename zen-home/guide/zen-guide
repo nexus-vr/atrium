@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""What the controllers and bare hands do, on a card in front of you.
+
+    zen-guide          opens it (the controller on the bar); again: closes it
+    zen-guide --first  only until you have closed it once (hooks/session.d)
+"""
+import os
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+HOME = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(HOME, "look"))
+import atrium_theme  # noqa: E402
+
+SEEN = os.path.join(GLib.get_user_state_dir(), "zen", "guide-seen")
+
+# (what you want, the controls for it: held together, or one after the other)
+CONTROLLERS = (
+    (("Point and click", (
+        ("Click, drag", "Trigger"),
+        ("Right click", "Press stick"),
+        ("Middle click", "Grip + Press stick"),
+        ("Scroll", "Stick"),
+        ("Enter", "B"),
+        ("Escape, go back", "Hold B"))),
+     ("Write", (
+         ("On-screen keyboard", "Its button on the bar"),
+         ("Speak", "Hold A")))),
+    (("Windows", (
+        ("Move, from anywhere on it", "Grip + Trigger"),
+        ("nearer or further", "Stick ↑ ↓"),
+        ("into a half, then a quarter", "Stick ← →"),
+        ("maximized", "Press stick"),
+        ("Window menu", "Press stick on its bar"),
+        ("Last window", "Grip + Stick ↓"))),
+     ("Around you", (
+         ("Launcher", "X"),
+         ("Overview", "Y"),
+         ("Workspaces", "Grip + Stick ← →"),
+         ("Turn the room", "Hold Grip"),
+         ("Bring it in front of you", "Menu")))),
+)
+HANDS = (
+    (("Pinch your thumb and…", (
+        ("Click, drag", "Index finger"),
+        ("Right click", "Middle finger"),
+        ("Scroll: then move your hand", "Ring finger"),
+        ("Escape, go back", "Little finger"))),),
+    (("With your palm facing you", (
+        ("Launcher", "Ring finger"),
+        ("Bring the room in front of you", "Left index finger"))),
+     ("On the bar", (
+         ("Overview, workspaces, keyboard", "Click"),)),
+     ("Windows", (
+         ("Move", "Pinch its bar"),
+         ("Window menu", "Middle finger on its bar")))),
+)
+INDENTED = {"nearer or further", "into a half, then a quarter", "maximized"}  # while you move it
+
+CSS = """
+window.guide { background-color: #0a0a0a; color: #fafafa; border: 1.5px solid #525252;
+  border-radius: 24px; font-family: "Geist", sans-serif; }
+.guide .title { font-size: 20px; font-weight: 600; }
+.guide .group { font-size: 13px; font-weight: 600; color: #a3a3a3; margin-top: 14px; }
+.guide .want { font-size: 15px; }
+.guide .want.more { color: #a3a3a3; margin-left: 14px; }
+.guide .control { font-size: 13px; font-weight: 500; background-color: transparent;
+  border: 1.5px solid var(--line-strong); border-radius: 8px; padding: 3px 9px; }
+.guide .plus { font-size: 13px; color: #a3a3a3; }
+.guide .note { font-size: 13px; color: #a3a3a3; }
+.guide .tabs { background-color: var(--fill); border-radius: 13px; padding: 3px; }
+.guide button { background-image: none; background-color: transparent; border: none;
+  box-shadow: none; border-radius: 10px; min-height: 30px; padding: 0 14px; font-size: 14px;
+  font-weight: 500; color: #a3a3a3; }
+.guide button:hover { color: #fafafa; }
+.guide button:checked { background-color: var(--fill-press); color: #fafafa; }
+.guide button.done { background-color: #fafafa; color: #0a0a0a; min-height: 38px; border-radius: 9999px; padding: 0 20px; font-weight: 600; }
+.guide button.done:hover { background-color: #e5e5e5; }
+"""
+
+
+def label(text, css, **more):
+    made = Gtk.Label(label=text, xalign=0, **more)
+    for name in css.split():
+        made.add_css_class(name)
+    return made
+
+
+def page(columns):
+    box = Gtk.Box(spacing=36, homogeneous=True)
+    for column in columns:
+        grid = Gtk.Grid(row_spacing=7, column_spacing=16, valign=Gtk.Align.START)
+        row = 0
+        for title, lines in column:
+            grid.attach(label(title, "group"), 0, row, 2, 1)
+            for want, controls in lines:
+                row += 1
+                grid.attach(label(want, "want more" if want in INDENTED else "want", hexpand=True), 0, row, 1, 1)
+                keys = Gtk.Box(spacing=6, halign=Gtk.Align.END)
+                for i, name in enumerate(controls.split(" + ")):
+                    if i:
+                        keys.append(label("+", "plus"))
+                    keys.append(label(name, "control"))
+                grid.attach(keys, 1, row, 1, 1)
+            row += 1
+        box.append(grid)
+    return box
+
+
+class Guide(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Controls", resizable=False)
+        self.set_decorated(False)
+        self.add_css_class("guide")
+        self.add_css_class("raised")
+        pages = Gtk.Stack(vhomogeneous=True)
+        pages.add_named(page(CONTROLLERS), "controllers")
+        pages.add_named(page(HANDS), "hands")
+        tabs = Gtk.Box(halign=Gtk.Align.END, valign=Gtk.Align.CENTER, hexpand=True)
+        tabs.add_css_class("tabs")
+        first = None
+        for name, text in (("controllers", "Controllers"), ("hands", "Bare hands")):
+            tab = Gtk.ToggleButton(label=text, group=first, active=first is None)
+            tab.connect("toggled", lambda t, n=name: t.get_active() and pages.set_visible_child_name(n))
+            first = first or tab
+            tabs.append(tab)
+        head = Gtk.Box(spacing=16)
+        head.append(label("Your controls", "title"))
+        head.append(tabs)
+        foot = Gtk.Box(spacing=16, margin_top=18)
+        foot.append(label("The controller on the bar shows this again.", "note", hexpand=True))
+        done = Gtk.Button(label="Got it")
+        done.add_css_class("done")
+        done.connect("clicked", lambda _b: self.close())
+        foot.append(done)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=22, margin_bottom=22,
+                      margin_start=26, margin_end=26)
+        for part in (head, pages, foot):
+            box.append(part)
+        self.set_child(box)
+        self.set_focus(done)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _k, key, _c, _s: key == Gdk.KEY_Escape and (self.close() or True))
+        self.add_controller(keys)
+        self.connect("close-request", self.closed)
+
+    def closed(self, _window):
+        os.makedirs(os.path.dirname(SEEN), exist_ok=True)
+        with open(SEEN, "w"):
+            pass
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.atrium.Guide",
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        atrium_theme.use_css(CSS)
+
+    def do_command_line(self, line):
+        first = "--first" in line.get_arguments()
+        window = self.get_active_window()
+        if window and not first:
+            window.close()
+        elif not window and not (first and os.path.exists(SEEN)):
+            Guide(self).present()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

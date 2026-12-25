@@ -1,0 +1,6 @@
+#!/bin/sh
+# Zen runs this for voice typing (hold A, or Super+H): tell the voice
+# service (zen-voice) to stop listening. Never blocks if it isn't running.
+F="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-voice.fifo"
+[ -p "$F" ] && timeout 1 sh -c "echo stop > '$F'"
+exit 0

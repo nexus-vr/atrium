@@ -1,0 +1,6 @@
+#!/bin/sh
+# Zen runs this on a Windows-key tap or the X button: show or hide the
+# launcher, starting it if it isn't running yet.
+gdbus call --session --timeout 2 --dest dev.atrium.Home --object-path /dev/atrium/Home \
+  --method org.gtk.Actions.Activate toggle '[]' '{}' >/dev/null 2>&1 \
+  || exec "${ZEN_HOME_DIR:-/opt/atrium/zen-home}/zen-home"

@@ -1,0 +1,8 @@
+[wallpaper]
+filepath = "/opt/atrium/share/backgrounds/zen/Atrium_Dots_3840x2160.png"
+
+[board]
+initial_count = 3
+
+[space]
+default_app = "zennist"

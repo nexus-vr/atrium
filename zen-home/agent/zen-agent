@@ -1,0 +1,57 @@
+#!/usr/bin/python3
+"""zen-agent: drive the Zen desktop from the command line (for AIs and scripts).
+
+    zen-agent state                     windows + the focused window's elements
+    zen-agent snapshot [window=files]   a window's elements, with refs (e12)
+    zen-agent click e12                 click by ref or by name: click Save
+    zen-agent set_text e7 "hello" submit=true
+    zen-agent key ctrl+s                shortcuts and keys
+    zen-agent launch files              open an app, wait for its window
+    zen-agent window place window=files angle=-30
+    zen-agent do '[{"click":"e4"},{"key":"Return"}]'
+    zen-agent help                      every method
+
+Arguments: positional values in order, or name=value (JSON values allowed:
+true, 3, [..], {..}). Output is the result text; failures go to stderr with
+exit code 1.
+"""
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from zen_agent_client import Client  # noqa: E402
+
+
+def parse(value):
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    method, params, positional = argv[0], {}, []
+    for arg in argv[1:]:
+        key, eq, value = arg.partition("=")
+        if eq and key.isidentifier():
+            params[key] = parse(value)
+        else:
+            positional.append(parse(arg) if arg[:1] in "[{" else arg)
+    if positional:
+        params["_args"] = positional
+    reply = Client().call(method, params)
+    result = reply.get("result")
+    if reply.get("ok"):
+        print(result if isinstance(result, str) else json.dumps(result, indent=1))
+        return 0
+    print(f"zen-agent: {reply.get('error')}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

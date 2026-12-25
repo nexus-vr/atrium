@@ -1,0 +1,30 @@
+Atrium
+Copyright (C) 2026 The Atrium project
+
+Atrium is made of parts under different licences. The full texts are in
+licenses/.
+
+1. The desktop's own parts (zen-home, theme, packaging, tools, brand sources,
+   and Atrium's changes to the parts under 2): GNU General Public License,
+   version 3 or later. See licenses/GPL-3.0.txt.
+
+   This program is free software: you can redistribute it and/or modify it
+   under the terms of the GNU General Public License as published by the Free
+   Software Foundation, either version 3 of the License, or (at your option)
+   any later version. It is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+   FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+   details.
+
+2. The parts that come from Zwin (zen, zen-remote, zen-mirror, zennist, zukou,
+   zwin): MIT License, Copyright (c) 2022 Akihiro Kiuchi & Taishi Eguchi. Each
+   folder keeps its LICENSE file. See licenses/MIT-Zwin.txt.
+
+3. The AI control API (zen-home/agent): MIT License. See
+   zen-home/agent/LICENSE.
+
+4. Other people's work that Atrium includes: see THIRD-PARTY.md.
+
+The name "Atrium" and the Open ring logo are not covered by these licences.
+Atrium is not affiliated with or endorsed by the Zwin project, Meta, or any
+other company named here.

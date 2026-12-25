@@ -1,0 +1,11 @@
+# Editor
+.vscode/
+
+.cache
+
+# Other
+build/
+
+subprojects/*
+!subprojects/*.wrap
+!subprojects/packagefiles

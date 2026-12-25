@@ -1,0 +1,1305 @@
+#!/usr/bin/python3
+"""The Zen top bar: Ubuntu's top bar, floating above you in VR.
+
+A slim shadcn-style pill: a launcher button on the left, the clock in the
+middle, and Wi-Fi, sound and power on the right. Zen recognises its app id
+(dev.atrium.Bar) and floats it above where you face, tilted toward you.
+"""
+
+import json
+import socket
+import os
+import subprocess
+import threading
+import time
+import sys
+
+os.environ["GDK_DEBUG"] = ",".join(
+    filter(None, [os.environ.get("GDK_DEBUG"), "no-portals"]))
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for folder in ("agents", "look", "zen-open"):
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), folder))
+sys.path.insert(0, HERE)
+import access  # noqa: E402
+import agenda  # noqa: E402
+import agents  # noqa: E402
+import alerts  # noqa: E402
+import apps  # noqa: E402
+import atrium_theme  # noqa: E402
+import clock  # noqa: E402
+import devices  # noqa: E402
+import dock  # noqa: E402
+import indicators  # noqa: E402
+import login  # noqa: E402
+import message  # noqa: E402
+import network  # noqa: E402
+import notifications  # noqa: E402
+import power  # noqa: E402
+import privacy  # noqa: E402
+import quick  # noqa: E402
+import rows  # noqa: E402
+import sound  # noqa: E402
+import toast  # noqa: E402
+import tray  # noqa: E402
+from atrium_theme import read_see_through, write_see_through  # noqa: E402
+
+APP_ID = "dev.atrium.Bar"
+HOOKS = os.path.expanduser("~/.config/zen-desktop/hooks")
+WIDTH, HEIGHT = 1060, 52
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+WINDOWS_FILE = os.path.join(RUNTIME, "zen-windows.json")
+SHELL_FILE = os.path.join(RUNTIME, "zen-shell.json")
+CONTROL_FIFO = os.path.join(RUNTIME, "zen-control")
+IDLE_LOCK_FILE = os.path.expanduser("~/.config/zen-desktop/lock-idle-minutes")
+IDLE_LOCK_CHOICES = [(0, "Never"), (5, "5 minutes"), (10, "10 minutes"),
+                     (15, "15 minutes"), (30, "30 minutes"), (60, "1 hour")]
+IDLE_LOCK_DEFAULT = 10
+
+
+def read_idle_lock():
+    try:
+        with open(IDLE_LOCK_FILE) as f:
+            return max(0, int(f.read().strip()))
+    except (OSError, ValueError):
+        return IDLE_LOCK_DEFAULT
+
+
+HIDDEN_APPS = {"dev.atrium." + name for name in (
+    "Home", "Bar", "Shell", "Emoji", "Lock", "Toast", "Osd", "Keyboard", "Share", "Guide", "Desk")}
+HERMES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "hermes", "zen-hermes")
+ROOM_TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                         "look", "zen-environment")
+ROOM_THUMBS = os.path.join(atrium_theme.FORK, "zennist", "environments", "previews", "thumbs")
+
+
+CSS = b"""
+* { font-family: "Geist", sans-serif; }
+window.bar { background: transparent; }
+.bar-pill {
+  background-color: #0a0a0a;
+  background-image: radial-gradient(circle, #1c1c1c 1px, transparent 1.5px);
+  background-size: 14px 14px;
+  border: 1px solid #262626;
+  border-radius: 9999px;
+  padding: 6px 8px;
+}
+.bar-button {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  box-shadow: none;
+  color: #fafafa;
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 12px;
+}
+.bar-button:not(menubutton):hover { background-color: var(--fill-hover); }
+.bar-button:active { background-color: var(--fill-press); }
+.bar-button image { color: #fafafa; -gtk-icon-size: 18px; }
+.bar-logo { font-weight: 600; font-size: 15px; letter-spacing: -0.2px; }
+.bar-grip {
+  color: #737373; font-size: 18px; min-width: 28px; margin-left: 2px;
+  border-radius: 9999px;
+}
+.bar-clock { color: #fafafa; font-size: 15px; font-weight: 600; font-feature-settings: "tnum"; }
+.bar-date { color: #a3a3a3; font-size: 15px; margin-left: 8px; }
+.app-dot {
+  min-width: 4px; min-height: 4px; border-radius: 9999px;
+  background-color: transparent; margin-top: 1px;
+}
+.app-dot { transition: min-width var(--move) var(--ease), background-color var(--move) var(--ease); }
+.app-dot.running { background-color: #737373; }
+.app-dot.focused { background-color: #fafafa; min-width: 12px; }
+.app-button { padding: 2px 4px 0 4px; min-width: 30px; }
+.bar-tool { padding: 0 7px; min-width: 22px; }
+.app-button image { -gtk-icon-size: 22px; }
+.bar-sep { margin: 9px 6px; }
+.clock-button > button {
+  background: transparent; border: none; box-shadow: none;
+  border-radius: 9999px; padding: 4px 12px; min-height: 0;
+}
+.clock-button > button:hover { background-color: var(--fill-hover); }
+.look-option, .room-option { background: transparent; padding: 6px; border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--line); font-weight: 500; }
+.look-option:hover, .room-option:hover { background: var(--fill); }
+.look-option:checked, .room-option:checked { background: var(--fill); box-shadow: inset 0 0 0 2px var(--sky), inset 0 0 0 3px var(--line-strong); }
+.room-thumb { border-radius: 9px; }
+.look-swatch-vanta { border-radius: 9px; background-color: #0c0c0d;
+  background-image: radial-gradient(circle, #5a5a5b 1px, transparent 1.5px); background-size: 9px 9px; }
+.look-swatch-chalk { border-radius: 9px; background-color: #e3e1de;
+  background-image: radial-gradient(circle, #a8a39d 1px, transparent 1.5px); background-size: 9px 9px;
+  box-shadow: inset 0 0 0 1px #c3bfb8; }
+.atrium-mark > button { padding: 2px 6px; }
+/*@chalk .atrium-mark image { filter: invert(1) brightness(0.45); } @*/
+calendar.zen-calendar {
+  background: transparent; border: none; color: #fafafa; font-size: 13px; padding: 4px;
+}
+calendar.zen-calendar > header { border: none; padding-bottom: 6px; }
+calendar.zen-calendar > header > label { color: #fafafa; font-weight: 500; }
+calendar.zen-calendar > header > button {
+  background: transparent; border: none; border-radius: 9999px;
+  box-shadow: none; color: #a3a3a3; min-height: 30px; min-width: 30px; padding: 0;
+}
+calendar.zen-calendar > header > button:hover { background-color: var(--fill-hover); color: #fafafa; }
+calendar.zen-calendar > grid > label.day-name { color: #a3a3a3; font-size: 13px; padding: 4px 0; }
+calendar.zen-calendar > grid > label.day-number {
+  border-radius: 9999px; min-width: 34px; min-height: 34px; padding: 0; margin: 1px;
+  transition: background-color var(--quick) var(--ease);
+}
+/* something is on that day: a dot under its number */
+calendar.zen-calendar > grid > label.day-number:checked {
+  background-color: transparent; border-radius: 9999px;
+  background-image: radial-gradient(circle, currentColor 1.6px, alpha(currentColor, 0) 2.2px);
+  background-size: 6px 6px; background-position: center 93%; background-repeat: no-repeat;
+}
+calendar.zen-calendar > grid > label.day-number:hover { background-color: var(--fill-hover); }
+calendar.zen-calendar > grid > label.day-number.other-month { color: #737373; }
+calendar.zen-calendar > grid > label.today { box-shadow: inset 0 0 0 1.5px var(--line-round); font-weight: 600; }
+calendar.zen-calendar > grid > label.day-number:selected {
+  background-color: var(--sky); color: var(--on-pastel); font-weight: 600;
+}
+calendar.zen-calendar > grid > label.today:selected {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--on-pastel) 55%, var(--sky));
+}
+calendar.zen-calendar > grid > label.week-number { color: #737373; }
+.qs-small {
+  background: transparent; border: 1px solid var(--line-round); border-radius: 9999px; box-shadow: none;
+  color: #a3a3a3; font-size: 13px; min-height: 28px; padding: 0 14px;
+}
+.qs-small:hover { background-color: var(--fill-hover); color: #fafafa; }
+.qs-app { color: #a3a3a3; font-size: 13px; font-weight: 500; }
+.qs-when { color: #a3a3a3; font-size: 13px; }
+.qs-text { color: #fafafa; font-size: 14px; }
+/* menu buttons look like the plain bar buttons (the power button keeps its box) */
+menubutton.bar-button:not(.bar-power) > button {
+  background-color: transparent; border: 1px solid transparent; box-shadow: none;
+  border-radius: 9999px; min-height: 36px; min-width: 36px; padding: 0 12px; color: #fafafa;
+}
+menubutton.bar-button:not(.bar-power) > button:hover { background-color: var(--fill-hover); }
+menubutton.bar-button:not(.bar-power) > button:checked { background-color: var(--fill-press); }
+/* a dot by the bell for unread notifications */
+menubutton.bar-button.unread > button {
+  background-image: radial-gradient(circle, #fb923c 3px, transparent 3.5px);
+  background-size: 8px 8px; background-repeat: no-repeat; background-position: 94% 22%;
+}
+menubutton.bar-tool { padding: 0; }
+menubutton.bar-button.bar-tool > button { padding: 0 7px; min-width: 22px; }
+/* the Control Center button: the status icons in one pill */
+menubutton.bar-status > button { padding: 0 16px; }
+menubutton.bar-status image { color: #fafafa; -gtk-icon-size: 18px; }
+/* the tabs: the open one is a plate */
+.cc { padding: 6px; min-width: 340px; }
+.tabs-list { background-color: var(--fill); border-radius: 13px; padding: 3px; }
+.tabs-trigger {
+  background: transparent; border: 1px solid transparent; box-shadow: none;
+  border-radius: 10px; color: #a3a3a3; font-size: 13px; font-weight: 500;
+  min-height: 0; padding: 6px 8px;
+}
+.tabs-trigger:hover { color: #fafafa; }
+.tabs-trigger image { -gtk-icon-size: 16px; }
+.tabs-trigger:checked { background-color: #0a0a0a; border-color: var(--line); color: #fafafa; }
+.qs-row { padding: 4px 6px; }
+/* quick settings */
+.qs { padding: 6px; min-width: 260px; }
+.qs-title { color: #fafafa; font-size: 15px; font-weight: 600; padding: 4px 6px 8px 6px; }
+.qs-hint { color: #a3a3a3; font-size: 13px; padding: 2px 6px 6px 6px; }
+.qs-subtitle { color: #a3a3a3; font-size: 13px; font-weight: 500; padding: 10px 6px 4px 6px; }
+.qs-note { color: #a3a3a3; font-size: 13px; padding: 4px 10px; }
+.qs-sep { margin: 7px 6px; }
+.qs-icon {
+  background: transparent; border: none; border-radius: 9999px;
+  box-shadow: none; color: #fafafa; min-height: 36px; min-width: 36px; padding: 0;
+}
+.qs-icon:hover { background-color: var(--fill-hover); }
+.qs-primary {
+  background-color: #fafafa; color: #0a0a0a; border: none; box-shadow: none;
+  border-radius: 9999px; font-size: 14px; font-weight: 600; min-height: 34px; padding: 0 18px;
+}
+.qs-primary:hover { background-color: #e5e5e5; }
+.qs-primary:disabled { background-color: var(--fill-press); color: #a3a3a3; }
+.qs entry { color: #fafafa; min-height: 36px; padding: 0 12px; }
+.workspaces { padding: 0 10px; min-width: 0; }
+.workspace-dot { min-width: 6px; min-height: 6px; border-radius: 9999px; background-color: #737373;
+  transition: min-width var(--move) var(--ease), background-color var(--move) var(--ease); }
+.workspace-dot.here { min-width: 18px; background-color: #fafafa; }
+.media { background-color: var(--fill); border-radius: 14px; padding: 8px 10px; }
+.media-art { border-radius: 8px; }
+"""
+
+
+def hermes_action(name):
+    """Show, hide or stop the Hermes panel (its D-Bus actions)."""
+    subprocess.Popen(["gdbus", "call", "--session", "--dest", "dev.atrium.Atrium",
+                      "--object-path", "/dev/atrium/Atrium", "--method", "org.gtk.Actions.Activate",
+                      name, "[]", "{}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def send_control(command):
+    try:
+        fd = os.open(CONTROL_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, (command + "\n").encode())
+    finally:
+        os.close(fd)
+
+# Off until you want them: a file of that name in your settings switches each on
+WISHES_DIR = os.path.expanduser("~/.config/zen-desktop")
+WISHES = (("keyboard-opens", "Keyboard opens in text boxes"),
+          ("show-desk", "Show the desktop and its files"))
+
+
+class Page:
+    """One tab of the Control Center. The menus were popovers of their own;
+    each now fills a page the same way (set_child, "show" to refresh,
+    popdown to close the Control Center)."""
+
+    def __init__(self, bar, name, title, icon=None):
+        """icon: on its tab instead of the title."""
+        self.bar, self.name, self.title, self.icon = bar, name, title, icon
+        self.child = None
+        self.on_show = []
+
+    def set_child(self, child):
+        self.child = child
+
+    def connect(self, signal, callback):
+        if signal == "show":
+            self.on_show.append(callback)
+
+    def popdown(self):
+        self.bar.control.popdown()
+
+    def shown(self):
+        for callback in self.on_show:
+            callback(self)
+
+
+class BarWindow(Gtk.ApplicationWindow):
+    menu_side = GObject.Property(type=Gtk.PositionType, default=Gtk.PositionType.TOP)
+
+    def __init__(self, app):
+        super().__init__(application=app, title="Bar")
+        self.set_default_size(WIDTH, HEIGHT)
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.add_css_class("bar")
+        self.connect("close-request", lambda _w: True)  # always there
+        self.open_menus = set()
+        self.widths = {}
+        self.network, self.sound = network.Network(), sound.Sound()
+        self.bluetooth, self.power = devices.Bluetooth(), power.Power()
+        self.privacy = privacy.Privacy()
+        self.airplane, self.access = quick.Airplane(self.network, self.bluetooth), access.Access()
+        self.login = login.Login(lambda: apps.desktop("lock"), lambda: send_control("screen-lock off"))
+        # what holds off the idle lock there does so here (Wayland apps tell Zen
+        # themselves)
+        self.login.connect("changed", lambda l: send_control(f"idle-inhibit {int(l.idle_held)}"))
+        self.add_controller(self._uses())
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+
+        self.pill = pill = Gtk.CenterBox()
+        pill.add_css_class("bar-pill")
+
+        # left: the grip (Zen slides the bar up and down when it's dragged:
+        # the first 40 px are Zen's), then the launcher
+        left = Gtk.Box(spacing=4)
+        grip = Gtk.Label(label="⠿", tooltip_text="Drag to move the bar up or down")
+        grip.add_css_class("bar-grip")
+        left.append(grip)
+        launcher = self._button(None, "Apps", lambda *_: self._hook("home-toggle"))
+        logo = Gtk.Label(label="Apps")
+        logo.add_css_class("bar-logo")
+        launcher.set_child(logo)
+        left.append(launcher)
+        # (asking Atrium: the orb docked on the bar)
+        separator = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        separator.add_css_class("bar-sep")
+        left.append(separator)
+        self.dock = dock.Dock(send_control, self._clear_view, self._give_back_keyboard)
+        left.append(self.dock)
+        pill.set_start_widget(left)
+
+        # middle: clock
+        middle = Gtk.Box()
+        self.clock = Gtk.Label()
+        self.clock.add_css_class("bar-clock")
+        self.date = Gtk.Label()
+        self.date.add_css_class("bar-date")
+        clock_box = Gtk.Box()
+        clock_box.append(self.clock)
+        clock_box.append(self.date)
+        # the clock opens this month (shadcn calendar)
+        self.clock_button = Gtk.MenuButton(tooltip_text="Calendar")
+        self.clock_button.set_child(clock_box)
+        self.clock_button.add_css_class("clock-button")
+        calendar_menu = self._calendar_menu()
+        self.clock_button.set_popover(calendar_menu)
+        # the Atrium mark beside the clock opens the agents
+        mark = Gtk.Image.new_from_file(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
+            "brand", "open-ring", "atrium-mark-bar-66.png"))
+        mark.set_pixel_size(22)
+        self.agents_button = Gtk.MenuButton(tooltip_text="Agents")
+        self.agents_button.set_child(mark)
+        self.agents_button.add_css_class("clock-button")
+        self.agents_button.add_css_class("atrium-mark")
+        agents_menu = self._build_agents()
+        self.agents_button.set_popover(agents_menu)
+        # both open over the middle of the bar, where the agents' cards sit:
+        # while one is open everything else steps back; it has the stage
+        self.on_stage = set()
+        for menu in (agents_menu, calendar_menu):
+            menu.connect("show", lambda m: self._stage(m, True))
+            menu.connect("closed", lambda m: self._stage(m, False))
+        middle.append(self.agents_button)
+        middle.append(self.clock_button)
+        self.message = message.Message(self, middle, lambda: hermes_action("stop"))
+        self.message.add_controller(self._uses())
+        # these pop up near where you look, wherever the bar is
+        self.osd = toast.Osd()
+        self.notifications = self.dock.server = notifications.Server(self.dock.show_app)
+        toast.Toast(self.notifications)
+        self.notifications.connect("changed", self._bell_changed)
+        self.warnings = power.Warnings(self.power, self.notifications)
+        pill.set_center_widget(middle)
+
+        # right: one Control Center (Wi-Fi, sound, display, alerts, power as
+        # tabs), its button showing the state at a glance
+        right = Gtk.Box(spacing=2)
+        self.pages = {}
+        self.control = self._clear_view(Gtk.Popover())
+        self.control.add_css_class("control-center")
+        self.wifi_icon = Gtk.Image.new_from_icon_name("network-offline-symbolic")
+        self.sound_icon = Gtk.Image.new_from_icon_name("audio-volume-high-symbolic")
+        self.bell_icon = Gtk.Image.new_from_icon_name("preferences-system-notifications-symbolic")
+        glance = Gtk.Box(spacing=14)
+        for icon in (self.wifi_icon, self.sound_icon, self.bell_icon):
+            glance.append(icon)
+        self.status = Gtk.MenuButton(tooltip_text="Control Center")
+        self.status.set_child(glance)
+        self.status.add_css_class("bar-button")
+        self.status.add_css_class("bar-status")
+        self.status.set_popover(self.control)
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._on_volume_scroll)
+        self.status.add_controller(scroll)
+        self._build_control_center()
+        right.append(tray.Tray(self))
+        # the workspaces, one dot each: click for the next, scroll either way
+        self.workspaces = self._button(None, "Workspaces (Super+Page Up / Page Down)",
+                                       lambda *_: send_control("workspace next"))
+        self.workspaces.add_css_class("workspaces")
+        self.workspace_dots = Gtk.Box(spacing=5, valign=Gtk.Align.CENTER)
+        self.workspaces.set_child(self.workspace_dots)
+        self.workspaces.set_visible(False)
+        self.workspaces_shown, self.scrolled = None, 0
+        for place in (self.workspaces, self.dock):
+            wheel = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL
+                                                  | Gtk.EventControllerScrollFlags.DISCRETE)
+            wheel.connect("scroll", self._on_workspace_scroll)
+            place.add_controller(wheel)
+        place = Gtk.Box()
+        place.append(self.workspaces)
+        right.append(place)
+        # every window at a glance, to pick one (also Super+Tab, Alt+Tab)
+        self.overview_button = self._button("focus-windows-symbolic",
+                                            "All windows (Super+Tab). Hold: show the desktop (Super+D)",
+                                            lambda *_: send_control("overview toggle"))
+        self.overview_button.add_css_class("bar-tool")
+        # held: every window away, or back (Super+D)
+        held = Gtk.GestureLongPress(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        held.connect("pressed", lambda g, *_: (g.set_state(Gtk.EventSequenceState.CLAIMED),
+                                               apps.desktop("show-desktop")))
+        self.overview_button.add_controller(held)
+        right.append(self.overview_button)
+        # auto-arrange stays one press away (also in Display, and Super+T)
+        self.tile_button = self._button("view-grid-symbolic", "Organize windows (Super+T)",
+                                        lambda *_: send_control("tile toggle"))
+        self.tile_button.add_css_class("bar-tool")
+        right.append(self.tile_button)
+        signs = Gtk.Box()
+        spare = indicators.load(self, signs)
+        right.append(signs)
+        right.append(self.status)
+        # what goes when the bar is full, the last first (and its spacing)
+        self.spare = {self.overview_button: 2, place: 2, **dict.fromkeys(spare, 0),
+                      self.tile_button: 2, self.date: 0}
+        pill.set_end_widget(right)
+
+        self.set_child(pill)
+        self.notify("menu-side")  # (a MenuButton had chosen one itself)
+        self._tick()
+        clock.SETTINGS.connect("changed", lambda *_: self._show_time())
+        for thing in (self.network, self.sound):
+            thing.connect("changed", self._refresh_status)
+        self._refresh_status()
+        self._refresh_windows()
+        GLib.timeout_add(400, self._refresh_windows)
+        self.shell_file = Gio.File.new_for_path(SHELL_FILE).monitor_file(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.shell_file.connect("changed", lambda *_: self._refresh_workspaces())
+        self._refresh_workspaces()
+        self.mode = None
+        indicators.follow(self.power, self._refresh_mode)
+        GLib.timeout_add(250, self._make_room)
+        # the lock screen comes after this long
+        GLib.timeout_add_seconds(2, lambda: send_control(f"idle-lock {read_idle_lock()}") and False)
+
+    # --- widgets --------------------------------------------------------------
+
+    def _button(self, icon, tooltip, on_click):
+        button = Gtk.Button(tooltip_text=tooltip)
+        if icon:
+            button.set_icon_name(icon)
+        button.add_css_class("bar-button")
+        button.connect("clicked", on_click)
+        return button
+
+    def _page(self, name, title, icon=None):
+        page = Page(self, name, title, icon)
+        self.pages[name] = page
+        return page
+
+    def _build_control_center(self):
+        """shadcn Tabs: a muted strip of triggers, the chosen one raised,
+        and its panel below. Opens on the tab used last."""
+        self._quick_menu()
+        network.page(self, self.network)
+        devices.page(self, self.bluetooth)
+        sound.page(self, self.sound)
+        self._appearance_menu()
+        alerts.page(self, self.notifications)
+        self._power_menu()
+        access.page(self, self.access)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.add_css_class("cc")
+        tabs = Gtk.Box(spacing=2)
+        tabs.add_css_class("tabs-list")
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.NONE,
+                               vhomogeneous=False, interpolate_size=True)
+        first = None
+        self.tab_buttons = {}
+        for name, page in self.pages.items():
+            self.stack.add_named(page.child, name)
+            tab = Gtk.ToggleButton(icon_name=page.icon, tooltip_text=page.title) if page.icon \
+                else Gtk.ToggleButton(label=page.title)
+            tab.add_css_class("tabs-trigger")
+            tab.set_hexpand(True)
+            if first is None:
+                first = tab
+            else:
+                tab.set_group(first)
+            tab.connect("toggled", self._on_tab, name)
+            self.tab_buttons[name] = tab
+            tabs.append(tab)
+        box.append(tabs)
+        box.append(self.stack)
+        self.control.set_child(box)
+        self.current_tab = "quick"
+        first.set_active(True)
+        # (before it is mapped: a menu that changes its size later blinks)
+        self.status.set_create_popup_func(lambda *_: self.pages[self.current_tab].shown())
+
+    def _on_tab(self, button, name):
+        if not button.get_active():
+            return
+        self.current_tab = name
+        self.stack.set_visible_child_name(name)
+        if self.control.get_visible():
+            self.pages[name].shown()
+
+    def open_tab(self, name):
+        """The Control Center on one of its tabs; closes it if already there."""
+        if self.control.get_visible() and self.current_tab == name:
+            self.control.popdown()
+            return
+        self.tab_buttons[name].set_active(True)
+        if not self.control.get_visible():
+            self.status.popup()
+
+    def _quick_menu(self):
+        page = self._page("quick", "Quick")
+        self.quick = quick.Quick(self)
+        page.set_child(self.quick)
+        page.connect("show", lambda *_: self.quick.opened())
+
+    def _fill_tiling(self):
+        try:
+            with open(SHELL_FILE) as f:
+                tiling = bool(json.load(f).get("tiling"))
+        except (OSError, ValueError):
+            tiling = False
+        self._quiet = True
+        self.tile_switch.set_active(tiling)
+        self._quiet = False
+
+    def _fill_wishes(self):
+        self._quiet = True
+        for name, switch in self.wish_switches.items():
+            switch.set_active(os.path.exists(os.path.join(WISHES_DIR, name)))
+        self._quiet = False
+
+    def _on_wish(self, switch, _param, name):
+        """The programs concerned look for the file: the keyboard, the desktop."""
+        path = os.path.join(WISHES_DIR, name)
+        if getattr(self, "_quiet", False):
+            return
+        if switch.get_active():
+            os.makedirs(WISHES_DIR, exist_ok=True)
+            open(path, "w").close()
+        elif os.path.exists(path):
+            os.remove(path)
+
+    def _on_tile_switch(self, switch, _param):
+        if getattr(self, "_quiet", False):
+            return
+        send_control("tile on" if switch.get_active() else "tile off")
+
+    # --- agents: open, close and make them (they dock beside Atrium) ----------
+
+    def _build_agents(self):
+        popover = self._clear_view(Gtk.Popover())
+        popover.add_css_class("control-center")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.add_css_class("qs")
+        box.set_size_request(340, -1)
+        title = Gtk.Label(label="Agents", xalign=0)
+        title.add_css_class("qs-title")
+        box.append(title)
+        hint = Gtk.Label(label="Open ones sit on the dock beside Atrium and work on their own. "
+                               "One call at a time.", xalign=0, wrap=True, max_width_chars=40)
+        hint.add_css_class("qs-hint")
+        box.append(hint)
+        self.agent_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_propagate_natural_height(True)
+        scroller.set_max_content_height(330)
+        scroller.set_child(self.agent_rows)
+        box.append(scroller)
+        separator = Gtk.Separator()
+        separator.add_css_class("qs-sep")
+        box.append(separator)
+        subtitle = Gtk.Label(label="New agent", xalign=0)
+        subtitle.add_css_class("qs-subtitle")
+        box.append(subtitle)
+        self.agent_name = Gtk.Entry(placeholder_text="Name, like Nova")
+        self.agent_role = Gtk.Entry(placeholder_text="What is it for? (research, coding, email…)")
+        for entry in (self.agent_name, self.agent_role):
+            entry.set_margin_start(6)
+            entry.set_margin_end(6)
+            entry.set_margin_bottom(6)
+            box.append(entry)
+        self.agent_role.connect("activate", lambda *_: self._create_agent())
+        actions = Gtk.Box(spacing=8)
+        actions.set_margin_start(6)
+        actions.set_margin_end(6)
+        self.agent_note = Gtk.Label(xalign=0, hexpand=True, wrap=True, max_width_chars=26)
+        self.agent_note.add_css_class("qs-note")
+        actions.append(self.agent_note)
+        self.agent_create = Gtk.Button(label="Create")
+        self.agent_create.add_css_class("qs-primary")
+        self.agent_create.connect("clicked", lambda *_: self._create_agent())
+        actions.append(self.agent_create)
+        box.append(actions)
+        popover.set_child(box)
+        self._agents_timer = 0
+
+        def shown(*_):
+            self._refresh_agents()
+            if not self._agents_timer:
+                self._agents_timer = GLib.timeout_add_seconds(2, self._refresh_agents)
+
+        def hidden(*_):
+            if self._agents_timer:
+                GLib.source_remove(self._agents_timer)
+                self._agents_timer = 0
+        self.agents_button.set_create_popup_func(shown)
+        popover.connect("closed", hidden)
+        return popover
+
+    def _refresh_agents(self):
+        """Rows are built once per set of agents and updated in place, so a
+        voice list that's open isn't pulled away by the 2 s refresh."""
+        try:
+            board = agents.board()
+            rows = [(slug, agents.info(slug)) for slug in agents.profiles()]
+        except OSError:
+            return GLib.SOURCE_CONTINUE
+        slugs = [slug for slug, _a in rows]
+        if slugs != getattr(self, "_agent_slugs", None):
+            self._agent_slugs = slugs
+            self._agent_widgets = {}
+            while (child := self.agent_rows.get_first_child()) is not None:
+                self.agent_rows.remove(child)
+            for slug, a in rows:
+                self.agent_rows.append(self._agent_row(slug, a))
+        for slug, a in rows:
+            status, switch, handler = self._agent_widgets[slug]
+            entry = board.get(slug)
+            if entry is None:
+                what = "Closed"
+            elif entry.get("status") == "working":
+                what = f"Working on “{(entry.get('task') or '…')[:48]}”"
+            else:
+                what = "Free"
+            if not a["desktop"]:
+                what += " · chat only"
+            status.set_label(what)
+            if switch is not None and switch.get_active() != (entry is not None):
+                switch.handler_block(handler)
+                switch.set_active(entry is not None)
+                switch.handler_unblock(handler)
+        return GLib.SOURCE_CONTINUE
+
+    def _agent_row(self, slug, a):
+        row = Gtk.Box(spacing=10)
+        row.add_css_class("qs-row")
+        dot = Gtk.Label()
+        dot.set_markup(f'<span foreground="{atrium_theme.color(a["color"])}" size="x-large">●</span>')
+        row.append(dot)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        name = Gtk.Label(label=a["name"], xalign=0)
+        name.add_css_class("qs-text")
+        texts.append(name)
+        status = Gtk.Label(xalign=0, ellipsize=3)
+        status.add_css_class("qs-when")
+        texts.append(status)
+        row.append(texts)
+        # the agent's voice on calls and spoken replies (saved in agents.json)
+        voices = list(agents.ALL_VOICES)
+        try:
+            current = agents.voice_of(slug)
+        except Exception:  # noqa: BLE001
+            current = voices[0]
+        voice = Gtk.DropDown.new_from_strings([v.capitalize() for v in voices])
+        voice.set_valign(Gtk.Align.CENTER)
+        voice.set_tooltip_text(f"{a['name']}'s voice")
+        voice.set_selected(voices.index(current) if current in voices else 0)
+        voice.connect("notify::selected",
+                      lambda d, _p, slug=slug: self._set_agent_voice(slug, d.get_selected()))
+        row.append(voice)
+        switch = handler = None
+        if not a["main"]:  # Atrium is always there
+            switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+            handler = switch.connect("state-set",
+                                     lambda _s, on, slug=slug: self._toggle_agent(slug, on))
+            row.append(switch)
+        self._agent_widgets[slug] = (status, switch, handler)
+        return row
+
+    def _set_agent_voice(self, slug, index):
+        voices = agents.ALL_VOICES
+        if index >= len(voices):
+            return
+        voice = voices[index]
+        try:
+            if voice == agents.voice_of(slug):
+                return
+            agents.set_voice(slug, voice)
+        except (OSError, ValueError) as error:
+            self.agent_note.set_label(f"Couldn't save the voice: {error}")
+            return
+        name = agents.info(slug)["name"]
+        self.agent_note.set_label(f"{name} now speaks as {voice.capitalize()}")
+        # a short sample in the new voice (zen-voice skips it during a call)
+        line = json.dumps({"cmd": "say", "agent": slug,
+                           "text": f"Hi, I'm {name}. This is my voice now."})
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1)
+                sock.connect(os.path.join(RUNTIME, "zen-voice.sock"))
+                sock.sendall((line + "\n").encode())
+        except OSError:
+            pass
+
+    def _toggle_agent(self, slug, on):
+        def work():
+            try:
+                agents.launch(slug) if on else agents.close(slug)
+            except OSError as error:
+                GLib.idle_add(self.agent_note.set_label, str(error))
+            GLib.timeout_add(1500, lambda: (self._refresh_agents(), False)[1])
+        threading.Thread(target=work, daemon=True).start()
+        return False  # let the switch move
+
+    def _create_agent(self):
+        name = self.agent_name.get_text().strip()
+        role = self.agent_role.get_text().strip()
+        if not name:
+            self.agent_note.set_label("Give it a name first")
+            return
+        self.agent_create.set_sensitive(False)
+        self.agent_note.set_label(f"Creating {name}…")
+
+        def work():
+            try:
+                slug = agents.create(name, role)
+                agents.launch(slug)
+                note = f"{agents.info(slug)['name']} is on the dock"
+                GLib.idle_add(self.agent_name.set_text, "")
+                GLib.idle_add(self.agent_role.set_text, "")
+            except (ValueError, RuntimeError, OSError) as error:
+                note = str(error)
+            GLib.idle_add(self.agent_note.set_label, note)
+            GLib.idle_add(self.agent_create.set_sensitive, True)
+            GLib.idle_add(self._refresh_agents)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _clear_view(self, popover):
+        """Menus open away from the floor: upward while the bar sits below
+        eye level (Zen publishes its height), downward when it's above."""
+        popover.add_css_class("roomy")
+        self.bind_property("menu-side", popover, "position", GObject.BindingFlags.SYNC_CREATE)
+        popover.connect("show", lambda *_: self.open_menus.add(popover))
+        popover.connect("closed", lambda *_: (self.open_menus.discard(popover),
+                                              self._give_back_keyboard()))
+        return popover
+
+    def _uses(self):
+        """Notices presses on the bar (a popup has to be watched by itself)."""
+        used = Gtk.EventControllerLegacy(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        used.connect("event", self._on_any_event)
+        return used
+
+    def _on_any_event(self, controller, _event):  # (_event is None: a PyGObject bug)
+        event = controller.get_current_event()
+        if event and event.get_event_type() == Gdk.EventType.BUTTON_RELEASE:
+            self._give_back_keyboard()
+        return False
+
+    def _give_back_keyboard(self):
+        """Used, and no menu open: typing goes to your window again."""
+        GLib.timeout_add(250, lambda: (self.open_menus or send_control("bar blur")) and False)
+
+    def take_keyboard(self):
+        """Ctrl+Alt+Tab: Tab, arrows and Enter work on the bar, from the apps
+        on; pressed again, from the clock, then from the signs."""
+        parts = (self.pill.get_start_widget(), self.pill.get_center_widget(),
+                 self.pill.get_end_widget())
+        now, following = self.get_focus(), 0
+        if self.is_active():
+            following = next((i for i, part in enumerate(parts, 1)
+                              if now and now.is_ancestor(part)), 0) % 3
+        else:
+            send_control(f"focus {self.number}")
+        self.set_focus(None)
+        parts[following].child_focus(Gtk.DirectionType.TAB_FORWARD)
+        self.set_focus_visible(True)
+
+    def _on_key(self, _keys, key, _code, _state):
+        """(an open menu gets Escape before the bar does)"""
+        if key == Gdk.KEY_Escape:
+            self.set_focus(None)
+            send_control("bar blur")
+        return key == Gdk.KEY_Escape
+
+    def _stage(self, menu, on):
+        """A menu that wants the stage opened or closed (one may open before
+        the other has closed)."""
+        before = bool(self.on_stage)
+        (self.on_stage.add if on else self.on_stage.discard)(menu)
+        if bool(self.on_stage) != before:
+            send_control("menu open" if on else "menu close")
+
+    def _calendar_menu(self):
+        popover = self._clear_view(Gtk.Popover())
+        calendar = Gtk.Calendar()
+        calendar.add_css_class("zen-calendar")
+        self.calendar_settings = Gio.Settings.new("org.gnome.desktop.calendar")
+        self.calendar_settings.bind("show-weekdate", calendar, "show-week-numbers",
+                                    Gio.SettingsBindFlags.GET)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.add_css_class("qs")
+        box.append(calendar)
+        self.agenda = agenda.Agenda(calendar)
+        box.append(self.agenda)
+        popover.set_child(box)
+
+        def back_to_today(*_):  # opens on today, whatever was browsed last time
+            today = GLib.DateTime.new_now_local()
+            calendar.select_day(today)
+            self.agenda.open()
+        self.clock_button.set_create_popup_func(back_to_today)
+        return popover
+
+    def _power_menu(self):
+        popover = self._page("power", "Power")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for label, word, destructive in (
+                ("Lock (Super+L)", "lock", False), ("Suspend", "suspend", False),
+                ("Log out…", "logout", False), ("Restart…", "restart", True),
+                ("Shut down…", "poweroff", True)):
+            item = Gtk.Button(label=label)
+            item.get_child().set_xalign(0)
+            item.add_css_class("menu-item")
+            if destructive:
+                item.add_css_class("destructive")
+            item.connect("clicked", lambda _b, w=word: (popover.popdown(), apps.desktop(w)))
+            box.append(item)
+            rule = {"lock": "lock-screen", "suspend": None}.get(word, "log-out")
+            if rule:
+                popover.connect("show", lambda _p, i=item, r=rule: i.set_visible(not apps.forbidden(r)))
+        # locks by itself when nobody's there (no keys, clicks or head moves)
+        row = Gtk.Box(spacing=8)
+        row.add_css_class("qs-row")
+        label = Gtk.Label(label="Lock when idle", xalign=0, hexpand=True)
+        label.add_css_class("qs-text")
+        row.append(label)
+        names = [name for _minutes, name in IDLE_LOCK_CHOICES]
+        idle = Gtk.DropDown.new_from_strings(names)
+        idle.set_valign(Gtk.Align.CENTER)
+        current = read_idle_lock()
+        minutes = [m for m, _name in IDLE_LOCK_CHOICES]
+        idle.set_selected(minutes.index(current) if current in minutes else 2)
+        idle.connect("notify::selected", self._on_idle_lock)
+        row.append(idle)
+        box.append(row)
+        popover.set_child(box)
+        return popover
+
+    def _on_idle_lock(self, dropdown, _param):
+        minutes = IDLE_LOCK_CHOICES[dropdown.get_selected()][0]
+        os.makedirs(os.path.dirname(IDLE_LOCK_FILE), exist_ok=True)
+        with open(IDLE_LOCK_FILE, "w") as f:
+            f.write(f"{minutes}\n")
+        send_control(f"idle-lock {minutes}")
+
+    # --- quick settings (shadcn popovers) ---------------------------------------
+
+    def _menu_box(self, popover, title, toggle=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.add_css_class("qs")
+        head = Gtk.Box(spacing=8)
+        label = Gtk.Label(label=title, xalign=0, hexpand=True)
+        label.add_css_class("qs-title")
+        head.append(label)
+        if toggle is not None:
+            head.append(toggle)
+        box.append(head)
+        popover.set_child(box)
+        return box
+
+    def _settings_row(self, popover, label, panel):
+        separator = Gtk.Separator()
+        separator.add_css_class("qs-sep")
+        button = Gtk.Button(label=label)
+        button.get_child().set_xalign(0)
+        button.add_css_class("menu-item")
+
+        button.connect("clicked", lambda *_: self.settings(panel))
+        return separator, button
+
+    def settings(self, panel):
+        self.control.popdown()
+        apps.settings(panel)
+
+    def _bell_changed(self, *_):
+        quiet = not self.notifications.settings.get_boolean("show-banners")
+        self.bell_icon.set_from_icon_name("notifications-disabled-symbolic" if quiet
+                                          else "preferences-system-notifications-symbolic")
+        if self.notifications.unread and not quiet:
+            self.status.add_css_class("unread")
+        else:
+            self.status.remove_css_class("unread")
+
+    @staticmethod
+    def _clear(box):
+        while (child := box.get_first_child()) is not None:
+            box.remove(child)
+
+    def _note(self, box, text):
+        note = Gtk.Label(label=text, xalign=0)
+        note.add_css_class("qs-note")
+        box.append(note)
+
+    def _appearance_menu(self):
+        """Windows: the tidy grid (Organize), and how see-through app
+        windows are (the room shows faintly behind them; saved as CSS the
+        theme loads, so it applies to apps opened after the change)."""
+        popover = self._page("display", "Display")
+        box = self._menu_box(popover, "Display")
+        # the look: Vanta (dark) or Chalk (light), each shown as a swatch
+        label = Gtk.Label(label="Look", xalign=0)
+        label.add_css_class("qs-subtitle")
+        box.append(label)
+        looks = Gtk.Box(spacing=8, homogeneous=True)
+        self.look_buttons = {}
+        first = None
+        for key, info in atrium_theme.THEMES.items():
+            button = Gtk.ToggleButton(tooltip_text=info["about"])
+            button.add_css_class("look-option")
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            swatch = Gtk.Box()
+            swatch.add_css_class(f"look-swatch-{key}")
+            swatch.set_size_request(-1, 36)
+            inner.append(swatch)
+            name = Gtk.Label(label=info["title"])
+            name.add_css_class("qs-text")
+            inner.append(name)
+            button.set_child(inner)
+            if first is None:
+                first = button
+            else:
+                button.set_group(first)
+            button.set_active(key == atrium_theme.current())
+            button.connect("toggled", self._on_look, key)
+            self.look_buttons[key] = button
+            looks.append(button)
+        box.append(looks)
+        # the room around you (zen-environment): a picture of each. The
+        # Look already brings Vanta's or Chalk's room, so this shows only
+        # when there are rooms of your own beyond those two
+        self.room_buttons = {}
+        title = Gtk.Label(label="Room", xalign=0, visible=False)
+        title.add_css_class("qs-subtitle")
+        box.append(title)
+        rooms = Gtk.FlowBox(visible=False,
+                            selection_mode=Gtk.SelectionMode.NONE,
+                            max_children_per_line=3, min_children_per_line=3,
+                            column_spacing=6, row_spacing=6, homogeneous=True)
+        threading.Thread(target=lambda: GLib.idle_add(self._show_rooms, self._rooms(), title, rooms),
+                         daemon=True).start()
+        box.append(rooms)
+        row = Gtk.Box(spacing=8)
+        label = Gtk.Label(label="Organize windows in a grid", xalign=0, hexpand=True)
+        label.add_css_class("qs-text")
+        row.append(label)
+        self.tile_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.tile_switch.connect("notify::active", self._on_tile_switch)
+        row.append(self.tile_switch)
+        row.add_css_class("qs-row")
+        box.append(row)
+        hint = Gtk.Label(label="Super+T does the same.", xalign=0)
+        hint.add_css_class("qs-hint")
+        box.append(hint)
+        self.wish_switches = {}
+        for name, text in WISHES:
+            row = Gtk.Box(spacing=8)
+            label = Gtk.Label(label=text, xalign=0, hexpand=True)
+            label.add_css_class("qs-text")
+            row.append(label)
+            switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+            switch.update_property([Gtk.AccessibleProperty.LABEL], [text])
+            switch.connect("notify::active", self._on_wish, name)
+            row.append(switch)
+            row.add_css_class("qs-row")
+            box.append(row)
+            self.wish_switches[name] = switch
+        popover.connect("show", lambda *_: (self._fill_tiling(), self._fill_looks(),
+                                            self._fill_wishes()))
+        label = Gtk.Label(label="Window see-through", xalign=0)
+        label.add_css_class("qs-subtitle")
+        box.append(label)
+        row = Gtk.Box(spacing=8)
+        self.see_through = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 60, 1)
+        self.see_through.set_draw_value(False)
+        self.see_through.set_hexpand(True)
+        self.see_through.set_size_request(200, -1)
+        self.see_through_value = Gtk.Label(label="", xalign=1)
+        self.see_through_value.add_css_class("qs-subtitle")
+        self.see_through_value.set_width_chars(4)
+        row.append(self.see_through)
+        row.append(self.see_through_value)
+        box.append(row)
+        hint = Gtk.Label(label="0% is solid. Apps opened after a change use it.",
+                         xalign=0, wrap=True, max_width_chars=34)
+        hint.add_css_class("qs-hint")
+        box.append(hint)
+        self.see_through.set_value(read_see_through())
+        self.see_through_value.set_label(f"{round(self.see_through.get_value())}%")
+        self.see_through.connect("value-changed", self._on_see_through)
+        return popover
+
+    def _show_rooms(self, found, title, rooms):
+        own = any(r["name"] not in ("vanta", "chalk") for r in found)
+        title.set_visible(own)
+        rooms.set_visible(own)
+        first = None
+        for room in found:
+            button = Gtk.ToggleButton(tooltip_text=room["description"])
+            button.add_css_class("room-option")
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            thumb = os.path.join(ROOM_THUMBS, room["name"] + ".jpg")
+            if os.path.exists(thumb):
+                picture = Gtk.Picture.new_for_filename(thumb)
+                picture.set_content_fit(Gtk.ContentFit.COVER)
+                picture.set_size_request(92, 58)
+                picture.add_css_class("room-thumb")
+                inner.append(picture)
+            name = Gtk.Label(label=room["title"])
+            name.add_css_class("qs-hint")
+            inner.append(name)
+            button.set_child(inner)
+            if first is None:
+                first = button
+            else:
+                button.set_group(first)
+            button.set_active(room["current"])
+            button.connect("toggled", self._on_room, room["name"])
+            self.room_buttons[room["name"]] = button
+            rooms.append(button)
+
+    def _fill_looks(self):
+        """Show the look and room in use (either can change elsewhere)."""
+        look = self.look_buttons.get(atrium_theme.current())
+        if look and not look.get_active():
+            look.set_active(True)
+        try:
+            with open(os.path.expanduser("~/.config/zen-desktop/environment")) as file:
+                room = file.read().strip() or "vanta"
+        except OSError:
+            room = "vanta"
+        button = self.room_buttons.get(room)
+        if button and not button.get_active():
+            self._quiet_rooms = True
+            button.set_active(True)
+            self._quiet_rooms = False
+
+    def _rooms(self):
+        """The rooms zen-environment knows, Vanta's and Chalk's first."""
+        try:
+            found = json.loads(subprocess.run([ROOM_TOOL, "list", "--json"],
+                                              capture_output=True, text=True,
+                                              timeout=10).stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+        order = {"vanta": 0, "chalk": 1, "nocturne": 2}
+        return sorted(found, key=lambda r: (order.get(r["name"], 9), r["name"]))
+
+    def _on_room(self, button, name):
+        if not button.get_active() or getattr(self, "_quiet_rooms", False):
+            return
+        threading.Thread(target=lambda: subprocess.run([ROOM_TOOL, "set", name],
+                                                       capture_output=True),
+                         daemon=True).start()
+
+    def _on_look(self, button, key):
+        """Switch the look (zen-theme): the bar, Atrium and the agents
+        restyle at once; apps take it when they're opened again."""
+        if button.get_active() and key != atrium_theme.current():
+            self.set_look(key)
+
+    @staticmethod
+    def set_look(key):
+        tool = os.path.join(os.path.dirname(HERE), "look", "zen-theme")
+        threading.Thread(target=lambda: subprocess.run([tool, "set", key], capture_output=True),
+                         daemon=True).start()
+
+    def other_look(self):
+        """Dark or light."""
+        self.set_look(next(k for k in atrium_theme.THEMES
+                           if atrium_theme.is_dark(k) != atrium_theme.is_dark()))
+
+    def _on_see_through(self, scale):
+        percent = round(scale.get_value())
+        self.see_through_value.set_label(f"{percent}%")
+        if getattr(self, "_see_through_timer", 0):
+            GLib.source_remove(self._see_through_timer)
+        self._see_through_timer = GLib.timeout_add(250, self._save_see_through, percent)
+
+    def _save_see_through(self, percent):
+        self._see_through_timer = 0
+        write_see_through(percent)
+        return GLib.SOURCE_REMOVE
+
+    # --- updates --------------------------------------------------------------
+
+    def _tick(self):
+        """Just after each full second."""
+        now = self._show_time()
+        GLib.timeout_add(1005 - now.get_microsecond() // 1000, self._tick)
+        return GLib.SOURCE_REMOVE
+
+    def _show_time(self):
+        now = GLib.DateTime.new_now_local()
+        for label, text in zip((self.clock, self.date), clock.bar_time(now)):
+            label.set_label(text)
+        return now
+
+    def _refresh_status(self, *_):
+        icon, says = self.network.says()
+        self.wifi_icon.set_from_icon_name(icon)
+        self.sound_icon.set_from_icon_name(self.sound.icon())
+        self.sound_icon.set_visible(self.sound.stream() is not None)
+        self.status.set_tooltip_text(f"{says} · {self.sound.says()}")
+
+    def _make_room(self):
+        """The bar keeps its width: when it is full some things go, then apps."""
+        def width(widget):
+            return widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        self.widths.update({w: width(w) + more for w, more in self.spare.items() if w.get_visible()})
+        room = WIDTH - width(self.get_child()) + width(self.dock) + \
+            sum(self.widths[w] for w in self.spare if w.get_visible())
+        for widget in self.spare:
+            fits = room - self.widths[widget] >= self.dock.needs()
+            widget.set_visible(fits)
+            room -= self.widths[widget] if fits else 0
+        self.dock.room = room
+        return GLib.SOURCE_CONTINUE
+
+    def _refresh_windows(self):
+        try:
+            with open(WINDOWS_FILE) as f:
+                windows = json.load(f)
+        except (OSError, ValueError):
+            windows = []
+        me = next((w for w in windows if w.get("kind") == "bar"), {})
+        self.number = me.get("id", 0)
+        side = Gtk.PositionType.TOP if me.get("elevation", -90) < -5 else Gtk.PositionType.BOTTOM
+        if side != self.menu_side:
+            self.menu_side = side
+        # the agents' panels are their orbs on the dock, not apps in the strip
+        now = self.workspaces_shown and self.workspaces_shown[0]
+        kinds = {w.get("kind", "app") for w in windows}
+        full = any(w.get("fullscreen") and not w.get("minimized")
+                   and w.get("workspace", now) in (now, 0) for w in windows)
+        self.notifications.hold(notifications.NOTHING if "lock" in kinds else
+                                notifications.URGENT if full else notifications.LOW)
+        windows = [w for w in windows if w.get("kind", "app") == "app"
+                   and w.get("app_id") not in HIDDEN_APPS
+                   and not (w.get("app_id") or "").startswith("dev.atrium.Agent.")]
+        self.dock.update(windows)
+        return GLib.SOURCE_CONTINUE
+
+    def _refresh_workspaces(self):
+        try:
+            with open(SHELL_FILE) as f:
+                shell = json.load(f)
+            now = (shell["workspace"], shell["workspaces"])
+        except (OSError, ValueError, KeyError):
+            now = (1, 1)
+        if now == self.workspaces_shown:
+            return
+        if self.workspaces_shown and self.workspaces_shown[0] != now[0]:
+            self.osd.say("view-paged-symbolic", f"Workspace {now[0]} of {now[1]}")
+        self.workspaces_shown = now
+        self.workspaces.set_visible(now[1] > 1)
+        self._clear(self.workspace_dots)
+        for n in range(1, now[1] + 1):
+            dot = Gtk.Box(valign=Gtk.Align.CENTER)
+            dot.add_css_class("workspace-dot")
+            if n == now[0]:
+                dot.add_css_class("here")
+            self.workspace_dots.append(dot)
+
+    def _refresh_mode(self):
+        """A key or a program changed the power mode."""
+        mode, before = self.power.mode(), self.mode
+        self.mode = mode
+        if before and mode != before and not self.control.get_visible():
+            self.osd.say(f"power-profile-{mode}-symbolic", power.MODES.get(mode, mode))
+
+    # --- actions --------------------------------------------------------------
+
+    def _hook(self, name):
+        path = os.path.join(HOOKS, name)
+        if os.access(path, os.X_OK):
+            subprocess.Popen([path], start_new_session=True)
+
+    def _open(self, *command):
+        env = dict(os.environ)
+        env.pop("GDK_DEBUG", None)
+        try:
+            subprocess.Popen(command, env=env, start_new_session=True)
+        except OSError:
+            pass
+
+    def _ask(self):
+        """Opens the Hermes panel (listening starts from its input field or
+        Start listening); with words waiting, sends them; pressed again
+        while open in its small view, opens the full one."""
+        state = ""
+        try:
+            with open(os.path.join(RUNTIME, "zen-hermes.state")) as f:
+                state = f.read().strip()
+        except OSError:
+            pass
+        if state == "ready":
+            self._open("gapplication", "action", "dev.atrium.Atrium", "submit")
+        else:
+            self._open(HERMES)
+
+    def _on_workspace_scroll(self, _controller, _dx, dy):
+        now = time.monotonic()
+        if now - self.scrolled > 0.25:  # (a stick pushed for a moment: one)
+            self.scrolled = now
+            send_control("workspace next" if dy > 0 else "workspace prev")
+        return True
+
+    def _on_volume_scroll(self, _controller, _dx, dy):
+        level = self.sound.level()
+        if level is not None:
+            self.sound.set_level(level + (-sound.STEP if dy > 0 else sound.STEP))
+            level = self.sound.level()
+            self.osd.say(self.sound.icon(), f"{level}%", level)
+        return True
+
+
+class BarApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.window = None
+
+    def do_activate(self):
+        if self.window is None:
+            atrium_theme.use_css("".join(  # Vanta or Chalk, live
+                [CSS.decode()] + [m.CSS for m in (
+                    agenda, alerts, dock, indicators, message, quick, rows, toast, tray)]))
+            # (hands tremble: moving inside an icon doesn't drag it)
+            Gtk.Settings.get_default().set_property("gtk-dnd-drag-threshold", 40)
+            self.window = BarWindow(self)
+            self._add_actions()
+        self.window.present()
+
+    def _add_actions(self):
+        """What the desktop service (shell/zen-shell) asks of the bar."""
+        window = self.window
+
+        def osd(text):
+            asked = json.loads(text)
+            window.osd.say(asked["icon"], asked.get("text", ""), asked.get("level"))
+
+        server = window.notifications
+
+        def notification():
+            """Presses the one that is shown."""
+            if server.showing:
+                server.act(server.showing["id"])
+            else:
+                window.open_tab("alerts")
+
+        def notice():
+            """Super+N: puts it in front of you, large and with the keyboard."""
+            if server.showing:
+                toast.Notice(server, server.showing)
+                server.over()
+            else:
+                window.open_tab("alerts")
+        for name, run in (("osd", osd), ("open", window.open_tab),
+                          ("favorite", lambda n: window.dock.number(int(n))),
+                          ("favorite-new", lambda n: window.dock.number(int(n), True)),
+                          ("recording", lambda on: window.sharing.told(on == "on"))):
+            action = Gio.SimpleAction.new(name, GLib.VariantType("s"))
+            action.connect("activate", lambda _a, value, r=run: r(value.unpack()))
+            self.add_action(action)
+        for name, run in (("notification", notification), ("notice", notice),
+                          ("focus", window.take_keyboard)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_, r=run: r())
+            self.add_action(action)
+
+
+if __name__ == "__main__":
+    sys.exit(BarApp().run(sys.argv[:1]))
