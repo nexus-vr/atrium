@@ -6,6 +6,10 @@ windows around you, built for headsets rather than streamed into one.
 **Early alpha.** Made for Ubuntu 26.04 and a Meta Quest on a USB cable; tested
 on one PC and one Quest 2.
 
+[![Spatial Computing for Linux: watch the film](https://atrium.institute/media/film.jpg)](https://youtu.be/KtDk3A89IwM)
+
+**[Watch the film](https://youtu.be/KtDk3A89IwM)**, four minutes on YouTube.
+
 ## Install
 
 Open a terminal and paste this:
