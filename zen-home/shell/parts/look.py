@@ -1,5 +1,5 @@
-"""What GNOME's settings say about the look counts at once: light and dark, contrast, fonts,
-text size, fewer animations, the magnifier, night light."""
+"""What GNOME's settings say about the look counts at once: light and dark, accent colour,
+contrast, fonts, text size, fewer animations, the magnifier, night light."""
 import os
 
 from common import HOME, Gio, control, spawn
@@ -40,7 +40,7 @@ def night(_bus, _sender, _path, _interface, _signal, change):
 FOLLOW = {
     "interface": {"color-scheme": look, "enable-animations": animations,
                   "monospace-font-name": look, "document-font-name": look,
-                  "text-scaling-factor": look},
+                  "text-scaling-factor": look, "accent-color": look},
     "a11y.interface": {"high-contrast": contrast, "reduced-motion": animations},
     "a11y.applications": {"screen-magnifier-enabled": lens},
     "a11y.magnifier": {"mag-factor": lens},

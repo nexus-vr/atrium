@@ -1,3 +1,12 @@
+# 0.1.3 (alpha)
+
+Two things people asked for:
+
+- **Save your window arrangement.** In the Control Center under Display, "Save this one" remembers where every window is. "Put it back" brings them back to those places, and opens the apps you closed.
+- **Your own accent colour.** Atrium now uses the colour you pick in Ubuntu's Settings, under Appearance, in a soft shade.
+
+**To update:** install Ubuntu's updates, log in to Atrium again, and plug in the headset so it gets the matching app.
+
 # 0.1.2 (alpha)
 
 **A security fix. Please update.**

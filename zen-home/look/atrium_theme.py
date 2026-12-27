@@ -350,12 +350,37 @@ def font(key, family, points):
     return chosen.get_family() or family, chosen.get_size() / Pango.SCALE or points
 
 
+# The accent colour of Settings > Appearance, as pastels: dark text (#1a1816) reads on each.
+SKY, SKY_LINE = "#7dd3fc", "#48849f"
+ACCENTS = {"blue": SKY, "teal": "#5eead4", "green": "#86efac", "yellow": "#fcd34d",
+           "orange": "#fdba74", "red": "#fca5a5", "pink": "#f9a8d4", "purple": "#c4b5fd",
+           "slate": "#cbd5e1", "brown": "#d9bc9c"}
+
+
+def accent():
+    """What is on, chosen or today: the colour you chose, or else sky."""
+    try:
+        return ACCENTS.get(setting("interface", "accent-color", chosen=True), SKY)
+    except Exception:  # an older GNOME has no such setting
+        return SKY
+
+
+def accented(text):
+    """The theme's CSS with your accent colour in it."""
+    colour = accent()
+    if colour == SKY:
+        return text
+    line = "#" + "".join(f"{round(int(colour[i:i + 2], 16) * .54 + ink * .46):02x}"
+                         for i, ink in ((1, 0x1a), (3, 0x18), (5, 0x16)))
+    return text.replace(SKY, colour).replace(SKY_LINE, line)
+
+
 def write_gtk_theme(name=None):
     """The GTK theme (shadcn) in the current look, from Vanta's sources."""
     changed = False
     for root, _dirs, files in os.walk(GTK_SRC):
         for file_name in files:
-            text = css(_read(root, file_name), name)
+            text = accented(css(_read(root, file_name), name))
             if not is_dark(name):
                 text = text.replace("dark */", "light (Atrium Chalk) */", 1)
             if file_name == "vars.css":  # (libadwaita names them only without GTK_THEME)
