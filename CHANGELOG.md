@@ -1,3 +1,12 @@
+# 0.1.2 (alpha)
+
+**A security fix. Please update.**
+
+- Atrium now only connects to a headset through the USB cable. Before, it also listened for headsets on your network, so another device on the same network could have posed as one, seen your windows and clicked in them. We don't know of anyone who did. The headset app now only takes connections through the cable, too.
+- The README now says how updates reach you, and how to turn them off.
+
+**To update:** install Ubuntu's updates, log in to Atrium again, and plug in the headset so it gets the matching app.
+
 # 0.1.1 (alpha)
 
 - Updates come with Ubuntu's: new versions of Atrium now show up in Ubuntu's Software Updater, together with everything else.

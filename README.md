@@ -32,8 +32,13 @@ The only things it can't do for you:
 
 If something fails, run `atrium-setup` again: it skips what is done.
 
-**Rather click?** Download `atrium_0.1.1_amd64.deb`, open it, press Install, then
+**Rather click?** Download `atrium_0.1.2_amd64.deb`, open it, press Install, then
 open **Set up Atrium** from your apps.
+
+**Updates:** the package adds an apt source,
+`/etc/apt/sources.list.d/atrium.sources`, so new versions come with your normal
+Ubuntu updates. To turn that off, change `Enabled: yes` to `no` in that file.
+Removing Atrium removes it.
 
 | Later | |
 |---|---|

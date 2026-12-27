@@ -1,7 +1,6 @@
 #pragma once
 
 #include "client/atomic-command-queue.h"
-#include "client/discovery-broadcast.h"
 #include "core/common.h"
 #include "zen-remote/client/remote.h"
 
@@ -64,7 +63,6 @@ class Remote : public IRemote {
  private:
   AtomicCommandQueue update_rendering_queue_;
 
-  DiscoveryBroadcasts discovery_broadcast_;
   std::shared_ptr<Session> current_session_;
   bool session_is_enabled_ = false;
   std::mutex current_session_mutex_;

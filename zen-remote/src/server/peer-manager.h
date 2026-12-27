@@ -25,17 +25,12 @@ class PeerManager final : public IPeerManager, public ILoopNotifierDelegate {
   void Notify(uint8_t signal) override;
 
  private:
-  bool ListenUdpBroadcast();
-  void AcceptUdpBroadcast(int fd, uint32_t mask);
   void StartPortForwardedPeerProber();
   void StopPortForwardedPeerProber();
   void PortForwardedPeerProbe(bool success);
 
   std::list<std::shared_ptr<Peer>> peers_;
   std::shared_ptr<ILoop> loop_;
-  boost::asio::io_context io_context_;
-  boost::asio::ip::udp::socket udp_socket_;
-  std::unique_ptr<FdSource> udp_socket_source_;
 
   LoopNotifier notifier_;
   std::thread port_forwarded_peer_prober_;

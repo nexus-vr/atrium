@@ -16,13 +16,14 @@ Remote::~Remote()
     current_session_->Shutdown();
     current_session_.reset();
   }
-  discovery_broadcast_.StopAndWait();
 }
 
 void
 Remote::StartGrpcServer()
 {
-  grpc_server_ = std::make_unique<GrpcServer>("0.0.0.0", kGrpcPort, this);
+  // only from the headset itself: there the cable (adb forward) arrives
+  grpc_server_ =
+      std::make_unique<GrpcServer>("127.0.0.1", kGrpcPort, this);
   grpc_server_->Start();
 }
 
@@ -31,7 +32,6 @@ Remote::EnableSession()
 {
   std::lock_guard<std::mutex> lock(current_session_mutex_);
   session_is_enabled_ = true;
-  if (!current_session_) discovery_broadcast_.StartIfNotRunning();
 }
 
 void
@@ -39,7 +39,6 @@ Remote::DisableSession()
 {
   std::lock_guard<std::mutex> lock(current_session_mutex_);
   session_is_enabled_ = false;
-  discovery_broadcast_.StopAndWait();
   if (current_session_) {
     current_session_->Shutdown();
     current_session_.reset();
@@ -65,7 +64,6 @@ Remote::ResetSession()
 
   current_session_ = std::make_shared<Session>();
 
-  discovery_broadcast_.StopAndWait();
 
   return current_session_;
 }
@@ -78,8 +76,6 @@ Remote::ClearSession(uint64_t id)
     current_session_->Shutdown();
     current_session_.reset();
   }
-  if (!current_session_ && session_is_enabled_)
-    discovery_broadcast_.StartIfNotRunning();
 }
 
 bool
