@@ -9,14 +9,14 @@ Architectures: amd64
 Components: main
 Description: Atrium, a spatial desktop for Linux
 Acquire-By-Hash: yes
-Date: Fri, 25 Dec 2026 18:04:01 UTC
+Date: Sun, 27 Dec 2026 02:24:59 UTC
 SHA256:
- 3a732a4c1ddf1ac1616f5f2e3f45d5f89fa97150c84a3cb8bbd7adf9828305b8 2621 main/binary-amd64/Packages
- bd81509ddb7dad28f9de52bdd30689bb03b0d2088ffd2de8ad418b25df5a26ca 1360 main/binary-amd64/Packages.xz
+ fb3a9fde27e021d499aad5c176d8fc755d2374deb688a65e6c58e04bb2724e17 2621 main/binary-amd64/Packages
+ ed77e2b5c97c188ec8ac3f7f6f13a517dc7df87c8ff0947d73fcb73e18e197e2 1356 main/binary-amd64/Packages.xz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQQXqZYCbq8wT87daeUtIvI7bNv6PgUCay6wEQAKCRAtIvI7bNv6
-PlImAP9k7L023Y30CSsjr9KEJH0lIxhBykg9z5Wk1YEWuhTf1QD8CMUigP+CUTUV
-A6MCHdV/T72bRjj5Yc3YB/RFguXpngE=
-=lnct
+iHUEARYKAB0WIQQXqZYCbq8wT87daeUtIvI7bNv6PgUCazB2+wAKCRAtIvI7bNv6
+Pp1CAQDQmqMqim0j1212ryMjQ1GjxN/2TEyP9ullUm0m1k9pLwEAuGhPivUw5aqp
+f980zBps5WeM038Qn+0lnf6JHSNTVgA=
+=oJ3M
 -----END PGP SIGNATURE-----
